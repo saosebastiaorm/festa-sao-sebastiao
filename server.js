@@ -4386,6 +4386,7 @@ vendas.registrarRotasVendas(app, {
   exigirPagina,
   verificarAcessoRetirada: verificarAcessoCaixa,
   limitadorOperador,
+  criarLimitador,
   sanitizarTexto,
   codigoPedidoValido
 });

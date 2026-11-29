@@ -15,6 +15,7 @@
 const lotesProduto = require("./lotes-produto");
 
 const TERMO_VERSAO = "2026-10-04";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_QTD_ITEM = 100;
 const MAX_ITENS_DIFERENTES = 30;
 
@@ -235,20 +236,27 @@ async function gravarTipoCartao(supabase, pedidoId, pagamentos) {
   } catch (e) { console.error("[CAIXA] tipo do cartão:", e.message); }
 }
 
-async function criarPedidoComItens(supabase, pedido, itens, prefixo, pagamentos) {
-  const { data, error } = await supabase.rpc("fpss_criar_pedido", {
+async function criarPedidoComItens(supabase, pedido, itens, prefixo, pagamentos, opId) {
+  const args = {
     p_pedido: pedido,
     p_itens: itensParaSql(itens),
     p_prefixo: prefixo,
     p_pagamentos: Array.isArray(pagamentos) ? pagamentos : []
-  });
+  };
+  /* com opId (venda do caixa / modo offline) o pedido é criado UMA vez só por código de operação:
+     reenviar a mesma venda devolve o pedido que já existe (SQL 2026-11-30-sync-offline) */
+  const { data, error } = opId
+    ? await supabase.rpc("fpss_criar_pedido_sync", { p_op_id: opId, ...args })
+    : await supabase.rpc("fpss_criar_pedido", args);
   if (error || !data) {
     console.error("[VENDAS] ERRO fpss_criar_pedido:", error);
     return { erro: "Erro ao salvar pedido." };
   }
-  await gravarTipoCartao(supabase, data.id, pagamentos);
-  await lotesProduto.gravarLotesNosItens(supabase, data.id, itens);
-  return { id: data.id, codigo_pedido: data.codigo_pedido };
+  if (!data.ja_existia) {
+    await gravarTipoCartao(supabase, data.id, pagamentos);
+    await lotesProduto.gravarLotesNosItens(supabase, data.id, itens);
+  }
+  return { id: data.id, codigo_pedido: data.codigo_pedido, ja_existia: data.ja_existia === true };
 }
 
 /* ---------------------------------------------------------------------
@@ -761,6 +769,9 @@ function registrarRotasVendas(app, deps) {
       const pg = montarPagamentosCaixa(req.body, total);
       if (pg.erro) return res.status(400).json({ sucesso: false, erro: pg.erro });
       const { pagamentos, forma, valorPix, valorRecebido, troco } = pg;
+      /* código único da venda (criado no aparelho): evita venda dobrada se a resposta se perder.
+         Venda com Pix não usa (cada tentativa gera um Pix novo). */
+      const opIdVenda = valorPix > 0 ? null : (UUID_RE.test(String(req.body?.op_id || "")) ? String(req.body.op_id) : null);
 
       /* dados do cliente: obrigatórios (e CPF validado) quando fica item
          pendente — a Retirada encontra o pedido pelo CPF ou pelo código */
@@ -813,7 +824,7 @@ function registrarRotasVendas(app, deps) {
         vendedor_nome: u.nome,
         caixa_sessao_id: sessao.id,
         data_pagamento: pago ? agora : null
-      }, itens, "CX", pagamentos);
+      }, itens, "CX", pagamentos, opIdVenda);
 
       if (criado.erro) return res.status(500).json({ sucesso: false, erro: criado.erro });
 
@@ -823,7 +834,13 @@ function registrarRotasVendas(app, deps) {
       if (pago) {
         pedido = await marcarPedidoComoPago(supabase, pedido);
         const entregarAgora = mapearEntregaPorCodigo(req.body?.entregar, pedido.id);
-        entrega = await entregarPorCodigo(pedido, entregarAgora, u);
+        /* venda repetida (mesmo op_id): se já entregou, não entrega de novo */
+        let jaEntregue = false;
+        if (criado.ja_existia) {
+          const { count } = await supabase.from("pedido_entregas").select("id", { count: "exact", head: true }).eq("pedido_id", pedido.id);
+          jaEntregue = (count || 0) > 0;
+        }
+        if (!jaEntregue) entrega = await entregarPorCodigo(pedido, entregarAgora, u);
         const { data: recarregado } = await supabase.from("pedidos").select("*").eq("id", pedido.id).single();
         if (recarregado) pedido = recarregado;
       }
@@ -1135,6 +1152,19 @@ function registrarRotasVendas(app, deps) {
     await anexarItens(supabase, pedido, { comEntregas: true });
     return res.json({ sucesso: true, pedido });
   });
+
+  /* ----------------------- MODO OFFLINE (sincronização) -----------------------
+     venda_caixa, entrega_retirada e cópias locais (produtos, pedidos_retirada).
+     Ver src/sync/sync.js e src/vendas/sync-vendas.js */
+  if (deps.criarLimitador) {
+    const { criarSync } = require("./sync-vendas");
+    const { registrarRotasSync } = require("../sync/sync");
+    const s = criarSync({
+      supabase, lotesProduto,
+      helpers: { arred, intPos, montarItensDoCarrinho, montarPagamentosCaixa, criarPedidoComItens, marcarPedidoComoPago, registrarEntrega, anexarItens, produtoComLotes, sessaoAberta, entregarPorCodigo }
+    });
+    registrarRotasSync(app, { supabase, exigirPagina, criarLimitador: deps.criarLimitador, handlers: s.handlers, provedores: s.provedores });
+  }
 }
 
 module.exports = {
