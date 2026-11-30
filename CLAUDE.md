@@ -1,0 +1,24 @@
+# FPSS 2027 — Backend (Node/Express + Supabase)
+
+Leia também o `CLAUDE.md` do repositório do frontend (`marcosbelgamazzi/fpss-frontend-oficial`): ele tem o
+contexto completo do projeto (festa 24/01/2027, Rolim de Moura/RO), cartelas, Pix Sicredi e decisões de negócio.
+
+## Como trabalhar aqui (inclusive em sessões na nuvem)
+- Responda ao Marcos sempre em português, curto e simples, sem formatação pesada. Ele é iniciante: passo a passo completo.
+- Faça as alterações direto nos arquivos e **faça o commit** ao terminar (mensagem em português, clara).
+- Banco: o Marcos roda os SQL de `database/` no Supabase (SQL Editor). Nunca rode SQL em produção; crie o arquivo `database/AAAA-MM-DD-nome.sql` (pode rodar de novo sem estragar) e avise.
+- Segredos (`.env`, `certs/`) NÃO estão no repositório e nunca devem aparecer em chat, commit ou log. Sem eles não dá para subir o servidor de verdade: use os testes abaixo (usam banco simulado).
+- Deploy: o Render publica a partir do `main`. Depois de publicar, confira se propagou.
+- Frontend e backend são repositórios separados: mudança que mexe nos dois precisa de dois commits/pushes (backend primeiro, depois frontend).
+
+## Estrutura
+- `server.js` — rotas principais (arquivo grande). Módulos em `src/` (vendas, sync, blocos, equipes, paroquia, divulgacoes...).
+- `database/` — SQL de migração, em ordem de data.
+
+## Modo offline (caixa e retirada) — criado em 11/2026
+- `src/sync/sync.js`: `/sync/push` (operações com `op_id` único, idempotentes), `/sync/pull` (cópias de consulta com cursor), painel e configuração. Chave `modo_offline` (tabela `sync_config`) nasce DESLIGADA.
+- `src/vendas/sync-vendas.js`: regras de `venda_caixa` e `entrega_retirada` (servidor recalcula preço; conflitos viram revisão, nunca perdem venda).
+- `database/2026-11-30-sync-offline.sql`: tabelas `sync_aparelhos`, `sync_operacoes`, `sync_config` e `pedidos.sync_op_id`.
+- Regras de ouro: servidor é a fonte da verdade; aparelho só guarda operações; reenviar a mesma operação nunca grava duas vezes; Pix só online.
+- Testes (sem internet e sem banco real): `node tests-offline/test-servidor.js` e `node tests-offline/test-vendas-sync.js`. Rode antes de qualquer mudança em sync/vendas.
+- Plano completo e status: Project "Site FPSS" no claude.ai (docs `projeto-modo-offline` e `modo-offline-status`).
