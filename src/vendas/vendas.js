@@ -1163,7 +1163,15 @@ function registrarRotasVendas(app, deps) {
       supabase, lotesProduto,
       helpers: { arred, intPos, montarItensDoCarrinho, montarPagamentosCaixa, criarPedidoComItens, marcarPedidoComoPago, registrarEntrega, anexarItens, produtoComLotes, sessaoAberta, entregarPorCodigo }
     });
-    registrarRotasSync(app, { supabase, exigirPagina, criarLimitador: deps.criarLimitador, handlers: s.handlers, provedores: s.provedores });
+    /* blocos de cartelas (acerto das comunidades sem internet) — src/blocos/sync-blocos.js */
+    const { criarSyncBlocos } = require("../blocos/sync-blocos");
+    const sb = criarSyncBlocos({ supabase });
+    registrarRotasSync(app, {
+      supabase, exigirPagina, criarLimitador: deps.criarLimitador,
+      paginasSync: ["caixa", "retirada", "leitor", "blocos"],
+      handlers: { ...s.handlers, ...sb.handlers },
+      provedores: { ...s.provedores, ...sb.provedores }
+    });
   }
 }
 

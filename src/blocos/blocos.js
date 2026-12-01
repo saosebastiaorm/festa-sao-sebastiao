@@ -885,6 +885,18 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
   /* ----------------------------- ACERTO ---------------------------- */
   app.post("/admin/blocos/acertar", ...base, pode("blocos_acertar"), async (req, res) => {
     const b = req.body || {};
+    /* código único do acerto (modo offline): se a resposta se perdeu e o aparelho
+       mandar de novo, devolve o acerto já gravado em vez de gravar outro */
+    const opId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(b.op_id || "")) ? String(b.op_id) : null;
+    if (opId) {
+      const { data: ja, error: ej } = await supabase.from("blocos_acertos")
+        .select("id, vendidas, devolvidas, valor_bruto, valor_comissao, valor_devido, valor_pago").eq("sync_op_id", opId).maybeSingle();
+      if (!ej && ja) {
+        return res.json({ sucesso: true, acerto_id: ja.id, vendidas: ja.vendidas, devolvidas: ja.devolvidas,
+          valor_bruto: Number(ja.valor_bruto), valor_comissao: Number(ja.valor_comissao), valor_devido: Number(ja.valor_devido),
+          valor_pago: Number(ja.valor_pago), ja_existia: true, aviso: null });
+      }
+    }
     const itens = (Array.isArray(b.itens) ? b.itens : []).slice(0, 200).map(i => {
       const cartelas = {};
       Object.entries(i.cartelas || {}).slice(0, 1000).forEach(([n, s]) => {
@@ -931,20 +943,30 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     const valorPago = pagamentos
       ? arred(pagamentos.reduce((s, p) => s + p.valor, 0))
       : arred(String(b.valor_pago ?? 0).replace(",", "."));
-    const { data, error } = await supabase.rpc("fpss_blocos_acertar", {
+    const argsAcerto = {
       p_responsavel_id: Number(b.responsavel_id),
       p_itens: itens,
       p_valor_pago: valorPago,
       p_observacao: texto(b.observacao, 300),
       p_lancador_id: req.lancador.id,
       p_lancador_nome: req.lancador.nome
-    });
+    };
+    /* com código único: acerto + formas de pagamento juntos (SQL 2026-12-01). Sem o SQL, segue como antes. */
+    let comOp = false;
+    let { data, error } = opId
+      ? await supabase.rpc("fpss_blocos_acertar_op", { ...argsAcerto, p_op_id: opId, p_pagamentos: pagamentos || [] })
+      : { data: null, error: { code: "SEM_OP" } };
+    if (opId && !error) comOp = true;
+    else if (!opId || error.code === "PGRST202" || /fpss_blocos_acertar_op/.test(String(error.message || ""))) {
+      ({ data, error } = await supabase.rpc("fpss_blocos_acertar", argsAcerto));
+    }
     if (error) { await liberarPixAcerto(pixUsados); return falha(res, error, "Erro ao registrar o acerto.", 409); }
+    if (comOp && data.ja_existia) { await liberarPixAcerto(pixUsados); return res.json({ sucesso: true, ...data, aviso: null }); }
     if (pixUsados.length) {
       await supabase.from("blocos_acerto_pix").update({ acerto_id: data.acerto_id }).in("id", pixUsados.map(x => x.id));
     }
     let aviso = null;
-    if (pagamentos && pagamentos.length) {
+    if (pagamentos && pagamentos.length && !comOp) {
       const { error: ep } = await supabase.from("blocos_acerto_pagamentos")
         .insert(pagamentos.map(p => ({ acerto_id: data.acerto_id, forma: p.forma, valor: p.valor, detalhe: p.detalhe })));
       if (ep) {
