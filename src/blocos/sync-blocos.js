@@ -15,6 +15,8 @@
    Precisa do SQL database/2026-12-01-sync-blocos.sql.
 ===================================================== */
 
+const { executarEntrega } = require("./blocos");
+
 const FORMAS = ["dinheiro", "pix", "cartao_debito", "cartao_credito", "pix_site"];
 const PAGINA = 1000;              /* o Supabase devolve no máximo 1000 linhas por consulta */
 const FOLGA_MS = 2 * 60 * 1000;   /* reenvia o que mudou nos últimos 2 min (transações que terminaram depois) */
@@ -154,6 +156,73 @@ function criarSyncBlocos({ supabase }) {
     throw new Error("acertar: muitas mudanças ao mesmo tempo");
   }
 
+  /* ------------------------- OPERAÇÃO: ENTREGA ------------------------- */
+  function validarEntrega(p) {
+    const r = p.responsavel || {};
+    if (!(Number(r.id) > 0) && !String(r.nome || "").trim()) return "Informe quem recebeu.";
+    if (p.separada === true) return "Separar blocos só com internet.";
+    if (!Array.isArray(p.blocos) || !p.blocos.length || p.blocos.length > 200) return "Lista de blocos inválida.";
+    for (const x of p.blocos) {
+      if (!Number.isInteger(Number(x?.bloco_id)) || !Array.isArray(x.cartelas) || !x.cartelas.length || x.cartelas.length > 1000) return "Bloco inválido.";
+    }
+    if (!(Number(p.plano_id) > 0)) return "Escolha o plano.";
+    if (!(Number(p.distribuidor_id) > 0)) return "Escolha o distribuidor.";
+    if (p.assinatura != null && (typeof p.assinatura !== "string" || !/^data:image\/(png|jpeg);base64,/.test(p.assinatura) || p.assinatura.length > 600000)) return "Assinatura inválida.";
+    if (!p.assinatura && p.sem_assinatura !== true) return "Falta a assinatura.";
+    return null;
+  }
+
+  /* tira as cartelas que já não estão livres (outro aparelho entregou antes) */
+  async function filtrarBlocos(p) {
+    const nums = [...new Set(p.blocos.flatMap(x => x.cartelas.map(n => parseInt(n, 10)).filter(Number.isFinite)))];
+    const cts = [];
+    for (let i = 0; i < nums.length; i += 500) {
+      const { data, error } = await supabase.from("blocos_cartelas").select("numero, bloco_id, status, entrega_id").in("numero", nums.slice(i, i + 500)).limit(1000);
+      if (error) throw new Error("ler cartelas: " + error.message);
+      cts.push(...(data || []));
+    }
+    const por = new Map(cts.map(c => [c.numero, c]));
+    const ocupadas = [], blocos = [];
+    for (const x of p.blocos) {
+      const livres = [];
+      for (const n of x.cartelas.map(v => parseInt(v, 10)).filter(Number.isFinite)) {
+        const c = por.get(n);
+        if (c && Number(c.bloco_id) === Number(x.bloco_id) && (c.status === "estoque" || c.status === "devolvida")) livres.push(n);
+        else ocupadas.push(n);
+      }
+      if (livres.length) blocos.push({ bloco_id: Number(x.bloco_id), cartelas: livres });
+    }
+    return { blocos, ocupadas };
+  }
+
+  async function aplicarEntrega(op, ctx) {
+    const p = op.payload;
+    const lancador = { id: ctx.usuario.id, nome: ctx.usuario.nome };
+    /* reenvio de uma entrega que já entrou (a resposta se perdeu): devolve a mesma, sem conferir de novo */
+    const { data: ja } = await supabase.from("blocos_recibos").select("id, responsavel_id").eq("sync_op_id", op.op_id).maybeSingle();
+    if (ja) return { status: "aplicada", resultado: { recibo_id: ja.id, responsavel_id: ja.responsavel_id, ja_existia: true } };
+    for (let tentativa = 0; tentativa < 3; tentativa++) {
+      const { blocos, ocupadas } = await filtrarBlocos(p);
+      const aviso = ocupadas.length
+        ? `Cartela(s) ${ocupadas.slice(0, 15).join(", ")}${ocupadas.length > 15 ? "…" : ""} já estavam com outra pessoa (entregues por outro lançamento) e NÃO foram entregues de novo. Confira quem está com elas.`
+        : null;
+      if (!blocos.length) {
+        return { status: "conflito", aviso: "Nada foi entregue: " + (aviso || "nenhuma cartela livre."), resultado: null };
+      }
+      const out = await executarEntrega(supabase, { ...p, blocos, separada: false, data_entrega: undefined }, lancador,
+        { opId: op.op_id, entregueEm: op.criado_em || null });
+      if (out.http === 200) {
+        const j = out.json;
+        return { status: aviso && !j.ja_existia ? "conflito" : "aplicada", aviso: j.ja_existia ? null : aviso,
+          resultado: { recibo_id: j.recibo_id, responsavel_id: j.responsavel_id, cartelas: j.cartelas, ja_existia: j.ja_existia === true } };
+      }
+      if (out.json && out.json.codigo === "CARTELA_INDISPONIVEL") continue;   /* corrida: confere de novo */
+      if (out.http === 400 || out.http === 409) throw recusar(out.json.erro || "Entrega recusada.");
+      throw new Error("entregar: " + (out.json && out.json.erro));          /* temporário: tenta de novo depois */
+    }
+    throw new Error("entregar: muitas mudanças ao mesmo tempo");
+  }
+
   /* ------------------------- CÓPIAS DE CONSULTA ------------------------- */
   async function lerTudo(montar, max = 20) {
     const out = [];
@@ -254,16 +323,35 @@ function criarSyncBlocos({ supabase }) {
     return { dados: (data || []).map(x => ({ id: x.numero, numero_chance1: x.numero_chance1, nome_comprador: x.nome_comprador, via_pix: x.via_pix === true })), cursor: v, modo: "substituir" };
   }
 
+  /* cartelas PAGAS do site para a conferência do sorteio (tela Cartelas) */
+  async function lerCartelasPagas(cursor) {
+    const { data: ult, count } = await supabase.from("cartelas").select("data_pagamento", { count: "exact" })
+      .eq("status", "pago").order("data_pagamento", { ascending: false, nullsFirst: false }).limit(1);
+    const v = `${count || 0}:${(ult && ult[0] && ult[0].data_pagamento) || ""}`;
+    if (cursor === v) return semMudanca(v);
+    const dados = [];
+    for (let i = 0; i < 60; i++) {
+      const { data, error } = await supabase.rpc("fpss_cartelas_pagas_conferencia").range(i * PAGINA, i * PAGINA + PAGINA - 1);
+      if (error) throw new Error(error.message);
+      dados.push(...(data || []).map(x => ({ id: x.numero_chance1, c2: x.numero_chance2, tipo: x.tipo, nome: x.nome_comprador, pago_em: x.data_pagamento })));
+      if (!data || data.length < PAGINA) break;
+    }
+    return { dados, cursor: v, modo: "substituir" };
+  }
+
   return {
     handlers: {
-      blocos_acerto: { permissao: "blocos_acertar", validar: validarAcerto, aplicar: aplicarAcerto }
+      blocos_acerto:  { permissao: "blocos_acertar", validar: validarAcerto, aplicar: aplicarAcerto },
+      blocos_entrega: { permissao: "blocos_entregar", maxPayload: 700000, validar: validarEntrega, aplicar: aplicarEntrega }
     },
     provedores: {
-      blocos_responsaveis: { permissao: "blocos", ler: lerResponsaveis },
-      blocos_catalogo:     { permissao: "blocos", ler: lerCatalogo },
-      blocos_entregas:     { permissao: "blocos", ler: lerEntregas },
-      blocos_cartelas:     { permissao: "blocos", ler: lerCartelas },
-      blocos_pagas_site:   { permissao: "blocos_acertar", ler: lerPagasSite }
+      /* a tela Cartelas (conferência do sorteio) também consulta a situação da cartela física */
+      blocos_responsaveis: { permissao: ["blocos", "cartelas"], ler: lerResponsaveis },
+      blocos_catalogo:     { permissao: ["blocos", "cartelas"], ler: lerCatalogo },
+      blocos_entregas:     { permissao: ["blocos", "cartelas"], ler: lerEntregas },
+      blocos_cartelas:     { permissao: ["blocos", "cartelas"], ler: lerCartelas },
+      blocos_pagas_site:   { permissao: "blocos_acertar", ler: lerPagasSite },
+      cartelas_pagas:      { permissao: "cartelas", ler: lerCartelasPagas }
     }
   };
 }

@@ -1168,7 +1168,7 @@ function registrarRotasVendas(app, deps) {
     const sb = criarSyncBlocos({ supabase });
     registrarRotasSync(app, {
       supabase, exigirPagina, criarLimitador: deps.criarLimitador,
-      paginasSync: ["caixa", "retirada", "leitor", "blocos"],
+      paginasSync: ["caixa", "retirada", "leitor", "blocos", "cartelas"],
       handlers: { ...s.handlers, ...sb.handlers },
       provedores: { ...s.provedores, ...sb.provedores }
     });

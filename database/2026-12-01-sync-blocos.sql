@@ -10,6 +10,8 @@
 --    (tudo ou nada), conferindo o código único.
 -- 4. fpss_blocos_pagas_site(): cartelas de bloco que já constam PAGAS no site
 --    (cópia no aparelho para abater o "Pix no site" mesmo sem internet).
+-- 5. blocos_recibos.sync_op_id + fpss_blocos_entregar_op(): entrega de blocos sem internet.
+-- 6. fpss_cartelas_pagas_conferencia(): cartelas pagas para a conferência do sorteio sem internet.
 -- =====================================================================
 
 -- 1. código único do acerto
@@ -79,6 +81,49 @@ language sql stable as $$
      and c.numero_chance1 ~ '^[0-9]+-[0-9]+$';
 $$;
 
+-- 5. ENTREGA de blocos com código único (entrega feita sem internet no dia da festa)
+alter table public.blocos_recibos add column if not exists sync_op_id uuid;
+create unique index if not exists blocos_recibos_sync_op_uk
+  on public.blocos_recibos (sync_op_id) where sync_op_id is not null;
+
+create or replace function public.fpss_blocos_entregar_op(
+  p_op_id uuid, p_responsavel jsonb, p_blocos jsonb, p_plano_id bigint, p_assinatura text,
+  p_lancador_id uuid, p_lancador_nome text, p_distribuidor_id bigint, p_separada boolean default false
+) returns jsonb
+language plpgsql as $$
+declare v_r public.blocos_recibos%rowtype; v jsonb;
+begin
+  if p_op_id is null then raise exception 'OP_INVALIDA'; end if;
+  perform pg_advisory_xact_lock(hashtext('blocos_entrega:' || p_op_id::text));
+
+  select * into v_r from public.blocos_recibos where sync_op_id = p_op_id;
+  if v_r.id is not null then
+    return jsonb_build_object('recibo_id', v_r.id, 'responsavel_id', v_r.responsavel_id, 'ja_existia', true,
+      'cartelas', (select coalesce(sum(quantidade_entregue), 0) from public.blocos_entregas where recibo_id = v_r.id),
+      'entregas', (select coalesce(jsonb_agg(jsonb_build_object('entrega_id', e.id, 'sequencial', b.sequencial,
+                     'numero_inicial', b.numero_inicial, 'numero_final', b.numero_final, 'quantidade', e.quantidade_entregue) order by e.id), '[]'::jsonb)
+                   from public.blocos_entregas e join public.blocos b on b.id = e.bloco_id where e.recibo_id = v_r.id));
+  end if;
+
+  v := public.fpss_blocos_entregar(p_responsavel, p_blocos, p_plano_id, p_assinatura, p_lancador_id, p_lancador_nome, p_distribuidor_id, p_separada);
+  update public.blocos_recibos set sync_op_id = p_op_id where id = (v->>'recibo_id')::bigint;
+  return v || jsonb_build_object('ja_existia', false);
+end;
+$$;
+
+-- 6. cartelas PAGAS do site (física e digital) para a conferência do sorteio sem internet
+--    (só número, tipo, nome e data — CPF e WhatsApp continuam só com internet)
+create or replace function public.fpss_cartelas_pagas_conferencia()
+returns table (numero_chance1 text, numero_chance2 text, tipo text, nome_comprador text, data_pagamento timestamptz)
+language sql stable as $$
+  select c.numero_chance1, c.numero_chance2, c.tipo, c.nome_comprador, c.data_pagamento
+    from public.cartelas c
+   where c.status = 'pago' and c.numero_chance1 is not null
+   order by c.numero_chance1;
+$$;
+
+grant execute on function public.fpss_blocos_entregar_op(uuid, jsonb, jsonb, bigint, text, uuid, text, bigint, boolean) to service_role;
+grant execute on function public.fpss_cartelas_pagas_conferencia() to service_role;
 grant execute on function public.fpss_blocos_acertar_op(uuid, bigint, jsonb, numeric, text, uuid, text, jsonb) to service_role;
 grant execute on function public.fpss_blocos_pagas_site() to service_role;
 notify pgrst, 'reload schema';

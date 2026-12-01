@@ -76,6 +76,120 @@ function idCartela(v) {
   return NaN;
 }
 
+/* função (cargo) de quem recebeu: só grava se foi informada; não derruba a entrega se a coluna ainda não existe */
+async function gravarFuncao(supabase, responsavelId, funcao) {
+  const f = texto(funcao, 60);
+  if (!responsavelId || !f) return;
+  const { error } = await supabase.from("blocos_responsaveis").update({ funcao: f }).eq("id", Number(responsavelId));
+  if (error) console.error("[BLOCOS] não gravou a função (rode o SQL 2026-10-31-funcao-responsavel.sql):", error.message);
+}
+
+const UUID_OP = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/* ---------------------------------------------------------------------
+   ENTREGA de blocos — usada pela rota (com internet) e pela fila do modo
+   offline (src/blocos/sync-blocos.js), com as MESMAS regras.
+   opcoes.opId: código único (não grava 2x)  ·  opcoes.entregueEm: hora real
+   da entrega feita sem internet. Devolve { http, json }.
+--------------------------------------------------------------------- */
+async function executarEntrega(supabase, b, lancador, opcoes = {}) {
+  const resp = (http, json) => ({ http, json });
+  const opId = UUID_OP.test(String(opcoes.opId || b.op_id || "")) ? String(opcoes.opId || b.op_id) : null;
+  if (opId) {
+    /* já gravada (a resposta se perdeu): devolve a mesma entrega */
+    const { data: rec, error: er } = await supabase.from("blocos_recibos").select("id, responsavel_id").eq("sync_op_id", opId).maybeSingle();
+    if (!er && rec) {
+      const { data: ents } = await supabase.from("blocos_entregas").select("id, quantidade_entregue, blocos(sequencial, numero_inicial, numero_final)").eq("recibo_id", rec.id).order("id");
+      return resp(200, { sucesso: true, ja_existia: true, recibo_id: rec.id, responsavel_id: rec.responsavel_id,
+        cartelas: (ents || []).reduce((t, e) => t + Number(e.quantidade_entregue || 0), 0),
+        entregas: (ents || []).map(e => ({ entrega_id: e.id, sequencial: e.blocos?.sequencial, numero_inicial: e.blocos?.numero_inicial, numero_final: e.blocos?.numero_final, quantidade: e.quantidade_entregue })) });
+    }
+  }
+  const dEnt = lerDataEntrega(b.data_entrega);
+  if (!dEnt.ok) return resp(400, { sucesso: false, erro: "Data da entrega inválida (não pode ser futura)." });
+  const r = b.responsavel || {};
+  const comunidadeId = Number(r.comunidade_id) || null;
+  let responsavel = r.id
+    ? { id: Number(r.id), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) }
+    : { nome: texto(r.nome, 100), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) };
+
+  let assinatura = typeof b.assinatura === "string" ? b.assinatura : null;
+  if (assinatura && (!/^data:image\/(png|jpeg);base64,/.test(assinatura) || assinatura.length > 600000)) {
+    return resp(400, { sucesso: false, erro: "Assinatura inválida. Limpe e assine de novo." });
+  }
+  const separada = b.separada === true;
+  if (separada) assinatura = null;
+  if (!separada && !assinatura && b.sem_assinatura !== true) {
+    return resp(400, { sucesso: false, erro: "Peça para a pessoa assinar com o dedo antes de confirmar." });
+  }
+
+  const blocos = (Array.isArray(b.blocos) ? b.blocos : []).slice(0, 200).map(x => ({
+    bloco_id: Number(x.bloco_id),
+    cartelas: (Array.isArray(x.cartelas) ? x.cartelas : []).map(n => parseInt(n, 10)).filter(Number.isFinite).slice(0, 1000)
+  }));
+
+  /* plano que exige cadastro: a pessoa precisa estar em "Vendedores de cartela" */
+  let vendedorLigar = null;
+  {
+    const { data: plano } = await supabase.from("blocos_planos").select("*").eq("id", Number(b.plano_id) || 0).maybeSingle();
+    if (plano && plano.exige_cadastro) {
+      const MSG = `O plano "${plano.nome}" exige cadastro de vendedor. Cadastre a pessoa em Vendedores de cartela e escolha o vendedor aqui.`;
+      let vendedorId = Number(b.vendedor_id) || null;
+      let jaLigado = false;
+      if (responsavel.id) {
+        const { data: rr } = await supabase.from("blocos_responsaveis").select("vendedor_id").eq("id", responsavel.id).maybeSingle();
+        if (rr && rr.vendedor_id) { vendedorId = rr.vendedor_id; jaLigado = true; }
+      }
+      if (!vendedorId) return resp(409, { sucesso: false, erro: MSG });
+      const { data: vend } = await supabase.from("vendedores_cartela").select("id,nome,ativo").eq("id", vendedorId).maybeSingle();
+      if (!vend || !vend.ativo) return resp(409, { sucesso: false, erro: "Esse vendedor não está cadastrado ou está inativo. " + MSG });
+      if (responsavel.id && !jaLigado) {
+        const { error: eLig } = await supabase.from("blocos_responsaveis").update({ vendedor_id: vendedorId }).eq("id", responsavel.id);
+        if (eLig) return resp(409, { sucesso: false, erro: eLig.code === "23505" ? `${vend.nome} já está ligado a outro cadastro de responsável. Busque o cadastro dele pelo nome.` : "Não foi possível ligar o vendedor ao responsável." });
+      } else if (!responsavel.id) {
+        const { data: existente } = await supabase.from("blocos_responsaveis").select("id").eq("vendedor_id", vendedorId).maybeSingle();
+        if (existente) responsavel = { id: existente.id, comunidade_id: comunidadeId, comunidade: responsavel.comunidade, telefone: responsavel.telefone, endereco: responsavel.endereco };
+        else vendedorLigar = vendedorId;
+      }
+    }
+  }
+
+  const args = {
+    p_responsavel: responsavel,
+    p_blocos: blocos,
+    p_plano_id: Number(b.plano_id) || null,
+    p_assinatura: assinatura,
+    p_lancador_id: lancador.id,
+    p_lancador_nome: lancador.nome,
+    p_distribuidor_id: Number(b.distribuidor_id) || null,
+    p_separada: separada
+  };
+  /* com código único (SQL 2026-12-01); sem o SQL, segue como antes */
+  let { data, error } = opId
+    ? await supabase.rpc("fpss_blocos_entregar_op", { ...args, p_op_id: opId })
+    : { data: null, error: { code: "SEM_OP" } };
+  if (!opId || (error && (error.code === "PGRST202" || /fpss_blocos_entregar_op/.test(String(error.message || ""))))) {
+    ({ data, error } = await supabase.rpc("fpss_blocos_entregar", args));
+  }
+  if (error) {
+    const traduzido = traduzirErro(error);
+    if (!traduzido) console.error("[BLOCOS] Erro ao registrar a entrega.", error);
+    return resp(traduzido ? 409 : 500, { sucesso: false, erro: traduzido || "Erro ao registrar a entrega.", codigo: (String(error.message || "").match(/[A-Z_]{6,}/) || [null])[0] });
+  }
+  if (data && data.ja_existia) return resp(200, { sucesso: true, ...data });
+  const entregueEm = !separada ? (opcoes.entregueEm || dEnt.iso) : null;
+  if (entregueEm && data && data.recibo_id) {
+    const { error: eD } = await supabase.from("blocos_entregas").update({ entregue_em: entregueEm }).eq("recibo_id", data.recibo_id);
+    if (eD) console.error("[BLOCOS] não gravou a data da entrega:", eD.message);
+  }
+  await gravarFuncao(supabase, data && data.responsavel_id, r.funcao);
+  if (vendedorLigar && data && data.responsavel_id) {
+    const { error: eLig } = await supabase.from("blocos_responsaveis").update({ vendedor_id: vendedorLigar }).eq("id", data.responsavel_id);
+    if (eLig) console.error("[BLOCOS] não ligou o vendedor ao responsável:", eLig.message);
+  }
+  return resp(200, { sucesso: true, ...data });
+}
+
 function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuario, PAPEIS_VALIDOS, criarPix, consultarPix, garantirPapeis }) {
 
   const papeisValidos = PAPEIS_VALIDOS || ["admin", "padrao", "voluntario"];
@@ -583,87 +697,11 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     res.json({ sucesso: true, recibo: data, entregas: entregas || [] });
   });
 
-  /* função (cargo) de quem recebeu: só grava se foi informada; não derruba a entrega se a coluna ainda não existe */
-  async function gravarFuncao(responsavelId, funcao) {
-    const f = texto(funcao, 60);
-    if (!responsavelId || !f) return;
-    const { error } = await supabase.from("blocos_responsaveis").update({ funcao: f }).eq("id", Number(responsavelId));
-    if (error) console.error("[BLOCOS] não gravou a função (rode o SQL 2026-10-31-funcao-responsavel.sql):", error.message);
-  }
 
   /* ---------------------------- ENTREGA ---------------------------- */
   app.post("/admin/blocos/entregar", ...base, pode("blocos_entregar"), async (req, res) => {
-    const b = req.body || {};
-    const dEnt = lerDataEntrega(b.data_entrega);
-    if (!dEnt.ok) return res.status(400).json({ sucesso: false, erro: "Data da entrega inválida (não pode ser futura)." });
-    const r = b.responsavel || {};
-    const comunidadeId = Number(r.comunidade_id) || null;
-    let responsavel = r.id
-      ? { id: Number(r.id), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) }
-      : { nome: texto(r.nome, 100), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) };
-
-    let assinatura = typeof b.assinatura === "string" ? b.assinatura : null;
-    if (assinatura && (!/^data:image\/(png|jpeg);base64,/.test(assinatura) || assinatura.length > 600000)) {
-      return res.status(400).json({ sucesso: false, erro: "Assinatura inválida. Limpe e assine de novo." });
-    }
-    const separada = b.separada === true;
-    if (separada) assinatura = null;
-    if (!separada && !assinatura && b.sem_assinatura !== true) {
-      return res.status(400).json({ sucesso: false, erro: "Peça para a pessoa assinar com o dedo antes de confirmar." });
-    }
-
-    const blocos = (Array.isArray(b.blocos) ? b.blocos : []).slice(0, 200).map(x => ({
-      bloco_id: Number(x.bloco_id),
-      cartelas: (Array.isArray(x.cartelas) ? x.cartelas : []).map(n => parseInt(n, 10)).filter(Number.isFinite).slice(0, 1000)
-    }));
-
-    /* plano que exige cadastro: a pessoa precisa estar em "Vendedores de cartela" */
-    let vendedorLigar = null;
-    {
-      const { data: plano } = await supabase.from("blocos_planos").select("*").eq("id", Number(b.plano_id) || 0).maybeSingle();
-      if (plano && plano.exige_cadastro) {
-        const MSG = `O plano "${plano.nome}" exige cadastro de vendedor. Cadastre a pessoa em Vendedores de cartela e escolha o vendedor aqui.`;
-        let vendedorId = Number(b.vendedor_id) || null;
-        let jaLigado = false;
-        if (responsavel.id) {
-          const { data: rr } = await supabase.from("blocos_responsaveis").select("vendedor_id").eq("id", responsavel.id).maybeSingle();
-          if (rr && rr.vendedor_id) { vendedorId = rr.vendedor_id; jaLigado = true; }
-        }
-        if (!vendedorId) return res.status(409).json({ sucesso: false, erro: MSG });
-        const { data: vend } = await supabase.from("vendedores_cartela").select("id,nome,ativo").eq("id", vendedorId).maybeSingle();
-        if (!vend || !vend.ativo) return res.status(409).json({ sucesso: false, erro: "Esse vendedor não está cadastrado ou está inativo. " + MSG });
-        if (responsavel.id && !jaLigado) {
-          const { error: eLig } = await supabase.from("blocos_responsaveis").update({ vendedor_id: vendedorId }).eq("id", responsavel.id);
-          if (eLig) return res.status(409).json({ sucesso: false, erro: eLig.code === "23505" ? `${vend.nome} já está ligado a outro cadastro de responsável. Busque o cadastro dele pelo nome.` : "Não foi possível ligar o vendedor ao responsável." });
-        } else if (!responsavel.id) {
-          const { data: existente } = await supabase.from("blocos_responsaveis").select("id").eq("vendedor_id", vendedorId).maybeSingle();
-          if (existente) responsavel = { id: existente.id, comunidade_id: comunidadeId, comunidade: responsavel.comunidade, telefone: responsavel.telefone, endereco: responsavel.endereco };
-          else vendedorLigar = vendedorId;
-        }
-      }
-    }
-
-    const { data, error } = await supabase.rpc("fpss_blocos_entregar", {
-      p_responsavel: responsavel,
-      p_blocos: blocos,
-      p_plano_id: Number(b.plano_id) || null,
-      p_assinatura: assinatura,
-      p_lancador_id: req.lancador.id,
-      p_lancador_nome: req.lancador.nome,
-      p_distribuidor_id: Number(b.distribuidor_id) || null,
-      p_separada: separada
-    });
-    if (error) return falha(res, error, "Erro ao registrar a entrega.", 409);
-    if (dEnt.iso && !separada && data && data.recibo_id) {
-      const { error: eD } = await supabase.from("blocos_entregas").update({ entregue_em: dEnt.iso }).eq("recibo_id", data.recibo_id);
-      if (eD) console.error("[BLOCOS] não gravou a data da entrega:", eD.message);
-    }
-    await gravarFuncao(data && data.responsavel_id, r.funcao);
-    if (vendedorLigar && data && data.responsavel_id) {
-      const { error: eLig } = await supabase.from("blocos_responsaveis").update({ vendedor_id: vendedorLigar }).eq("id", data.responsavel_id);
-      if (eLig) console.error("[BLOCOS] não ligou o vendedor ao responsável:", eLig.message);
-    }
-    res.json({ sucesso: true, ...data });
+    const out = await executarEntrega(supabase, req.body || {}, req.lancador);
+    res.status(out.http).json(out.json);
   });
 
   // confirmar a entrega de blocos que estavam só separados (visita feita)
@@ -688,7 +726,7 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
       p_assinatura: assinatura, p_lancador_id: req.lancador.id, p_lancador_nome: req.lancador.nome
     });
     if (error) return falha(res, error, "Erro ao confirmar a entrega.", 409);
-    await gravarFuncao(data && data.responsavel_id, r.funcao);
+    await gravarFuncao(supabase, data && data.responsavel_id, r.funcao);
     if (dEnt.iso && entregas.length) {
       const { error: eD } = await supabase.from("blocos_entregas").update({ entregue_em: dEnt.iso }).in("id", entregas);
       if (eD) console.error("[BLOCOS] não gravou a data da entrega:", eD.message);
@@ -1222,4 +1260,4 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
   });
 }
 
-module.exports = { registrarRotasBlocos };
+module.exports = { registrarRotasBlocos, executarEntrega, traduzirErro };

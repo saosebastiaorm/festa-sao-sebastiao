@@ -12,6 +12,7 @@
 
    Handler = {
      permissao: "caixa",                      // chave da tela/função exigida
+     maxPayload: 20000,                       // opcional: tamanho máximo do JSON da operação
      validar(payload) -> string|null,        // texto do erro ou null
      aplicar(op, ctx) -> { status?, resultado?, aviso? }
         // status: "aplicada" (padrão) ou "conflito"
@@ -111,7 +112,8 @@ function registrarRotasSync(app, opcoes) {
     if (!h) return { op_id, status: "recusada", erro: "Tipo de operação desconhecido." };
     const payload = item.payload && typeof item.payload === "object" ? item.payload : null;
     if (!payload) return { op_id, status: "recusada", erro: "Dados da operação inválidos." };
-    if (JSON.stringify(payload).length > MAX_PAYLOAD) return { op_id, status: "recusada", erro: "Operação grande demais." };
+    /* cada tipo pode aceitar mais (ex.: entrega de blocos leva a assinatura em imagem) */
+    if (JSON.stringify(payload).length > (h.maxPayload || MAX_PAYLOAD)) return { op_id, status: "recusada", erro: "Operação grande demais." };
     if (!temPermissao(req, h.permissao)) return { op_id, status: "recusada", erro: "Sem permissão para esta operação." };
     /* a operação só vale para quem a criou (aparelho trocado de usuário não pode jogar venda no caixa de outro) */
     if (!item.usuario_id || item.usuario_id !== usuario.id) return { op_id, status: "recusada", erro: "Operação feita por outro usuário. Entre com o usuário que a fez para enviar." };
