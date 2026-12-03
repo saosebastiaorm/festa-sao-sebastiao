@@ -74,7 +74,8 @@ function criarSync(ctx) {
 
       const dataVenda = op.criado_em || new Date().toISOString();
       const criado = await criarPedidoComItens(supabase, {
-        nome: "Cliente do caixa",
+        /* identificação opcional (nome, mesa...) digitada no caixa */
+        nome: String(op.payload.cliente_nome || "").replace(/[<>]/g, "").trim().slice(0, 100) || "Cliente do caixa",
         sobrenome: "",
         cpf: null,
         telefone: null,

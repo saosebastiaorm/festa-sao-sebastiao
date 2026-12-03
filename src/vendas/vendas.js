@@ -869,6 +869,57 @@ function registrarRotasVendas(app, deps) {
     return res.json({ sucesso: true, sessao: data, totais: resumo.totais });
   });
 
+  /* ------------- CAIXA CHAMA O ADMINISTRADOR (SQL 2026-12-03b) ------------- */
+  const SEM_TABELA_CHAMADOS = "O botão de chamar ainda não foi instalado no servidor (SQL 2026-12-03b-caixa-chamados.sql).";
+  app.post("/caixa/chamar", ...acessoCaixa, async (req, res) => {
+    const u = usuarioDaReq(req);
+    const sessao = await sessaoAberta(u.id);
+    const motivo = sanitizarTexto(req.body?.motivo, 200) || "Precisa do administrador";
+    /* já tem chamado em aberto: atualiza o motivo e devolve o mesmo (não duplica) */
+    const { data: atual, error: e1 } = await supabase.from("caixa_chamados").select("*")
+      .eq("operador_id", u.id).in("status", ["aberto", "a_caminho"]).order("id", { ascending: false }).limit(1).maybeSingle();
+    if (e1) return res.status(500).json({ sucesso: false, erro: SEM_TABELA_CHAMADOS });
+    if (atual) {
+      const { data } = await supabase.from("caixa_chamados").update({ motivo, status: "aberto", atualizado_em: new Date().toISOString() }).eq("id", atual.id).select().single();
+      return res.json({ sucesso: true, chamado: data || atual });
+    }
+    const { data, error } = await supabase.from("caixa_chamados").insert([{
+      sessao_id: sessao ? sessao.id : null, caixa_numero: sessao ? sessao.numero : null,
+      operador_id: u.id, operador_nome: u.nome, motivo
+    }]).select().single();
+    if (error) return res.status(500).json({ sucesso: false, erro: SEM_TABELA_CHAMADOS });
+    return res.json({ sucesso: true, chamado: data });
+  });
+  app.get("/caixa/chamado", ...acessoCaixa, async (req, res) => {
+    const u = usuarioDaReq(req);
+    const { data, error } = await supabase.from("caixa_chamados").select("*").eq("operador_id", u.id)
+      .order("id", { ascending: false }).limit(1).maybeSingle();
+    if (error) return res.json({ sucesso: true, ativo: false, chamado: null });
+    return res.json({ sucesso: true, ativo: true, chamado: data && ["aberto", "a_caminho"].includes(data.status) ? data : null, ultimo: data || null });
+  });
+  app.post("/caixa/chamado/cancelar", ...acessoCaixa, async (req, res) => {
+    const u = usuarioDaReq(req);
+    await supabase.from("caixa_chamados").update({ status: "cancelado", atualizado_em: new Date().toISOString() })
+      .eq("operador_id", u.id).in("status", ["aberto", "a_caminho"]);
+    return res.json({ sucesso: true });
+  });
+  /* tela Caixas: chamados em aberto (a tela confere a cada poucos segundos) */
+  app.get("/admin/caixas/chamados", exigirPagina("caixas"), async (req, res) => {
+    const { data, error } = await supabase.from("caixa_chamados").select("*")
+      .in("status", ["aberto", "a_caminho"]).order("criado_em", { ascending: true }).limit(50);
+    if (error) return res.json({ sucesso: true, ativo: false, chamados: [] });
+    return res.json({ sucesso: true, ativo: true, chamados: data || [], agora: new Date().toISOString() });
+  });
+  app.post("/admin/caixas/chamados/:id/:acao", exigirPagina("caixas"), async (req, res) => {
+    const acao = req.params.acao === "resolvido" ? "resolvido" : req.params.acao === "a_caminho" ? "a_caminho" : null;
+    if (!acao) return res.status(400).json({ sucesso: false, erro: "Ação inválida." });
+    const adm = usuarioDaReq(req);
+    const { error } = await supabase.from("caixa_chamados").update({ status: acao, atendido_por: adm.nome, atualizado_em: new Date().toISOString() })
+      .eq("id", Number(req.params.id));
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível atualizar." });
+    return res.json({ sucesso: true });
+  });
+
   /* ----------------------- CAIXA: VENDA --------------------------- */
   app.post("/caixa/venda", ...acessoCaixa, async (req, res) => {
     try {
