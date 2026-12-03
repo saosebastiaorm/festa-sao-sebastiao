@@ -1145,6 +1145,23 @@ function registrarRotasVendas(app, deps) {
     return res.json({ sucesso: true, resultado: data });
   });
 
+  /* excluir pedido: SOMENTE administrador; guarda cópia em pedidos_excluidos */
+  app.post("/admin/pedidos/:id/excluir", exigirPagina("pedidos"), async (req, res) => {
+    if (req.papelUsuario !== "admin") {
+      return res.status(403).json({ sucesso: false, erro: "Somente o administrador pode excluir pedidos." });
+    }
+    const u = usuarioDaReq(req);
+    const motivo = sanitizarTexto(req.body?.motivo, 300);
+    if (!motivo) return res.status(400).json({ sucesso: false, erro: "Informe o motivo da exclusão." });
+    const { data, error } = await supabase.rpc("fpss_excluir_pedido", {
+      p_pedido_id: Number(req.params.id),
+      p_motivo: motivo,
+      p_usuario_nome: u.nome
+    });
+    if (error) return res.status(400).json({ sucesso: false, erro: mensagemErroSql(error, "Erro ao excluir pedido.") });
+    return res.json({ sucesso: true, resultado: data });
+  });
+
   /* histórico completo de um pedido (itens + entregas) pro admin */
   app.get("/admin/pedidos/:id/detalhe", exigirPagina("pedidos"), async (req, res) => {
     const { data: pedido } = await supabase.from("pedidos").select("*").eq("id", Number(req.params.id)).maybeSingle();
