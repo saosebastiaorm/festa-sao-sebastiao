@@ -281,6 +281,7 @@ const PAGINAS_ADMIN = [
   { chave: "lotes_criar",         pai: "lotes",    padrao: true,  nome: "Criar lote e importar cartelas",             pagina: null },
   { chave: "lotes_ativar",        pai: "lotes",    padrao: true,  nome: "Ativar e desativar lote",                    pagina: null },
   { chave: "caixas_fechar",       pai: "caixas",   padrao: true,  nome: "Fechar o caixa de outra pessoa",             pagina: null },
+  { chave: "caixas_fichas",       pai: "caixas",   padrao: false, nome: "Entregar e corrigir fichas dos caixas",      pagina: null },
   { chave: "vendedores_documentos", pai: "vendedores", padrao: true, nome: "Ver documentos do vendedor",              pagina: null },
   { chave: "vendedores_excluir",  pai: "vendedores", padrao: true, nome: "Excluir vendedor",                          pagina: null },
   { chave: "contatos_envio",      pai: "contatos", padrao: true,  nome: "Enviar avisos (marcar quem já recebeu)",     pagina: null },

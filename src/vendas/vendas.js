@@ -553,7 +553,7 @@ async function produtosDaSessao(supabase, sessao, pagas) {
   }
   let fichasAtivas = true, temSobra = false;
   const { data: fichas, error } = await supabase.from("caixa_fichas")
-    .select("tipo,produto_codigo,produto_nome,quantidade,created_at,lancador_nome").eq("sessao_id", sessao.id).order("id");
+    .select("id,tipo,produto_codigo,produto_nome,quantidade,created_at,lancador_nome").eq("sessao_id", sessao.id).order("id");
   if (error) fichasAtivas = false;
   for (const f of fichas || []) {
     const l = linha(f.produto_codigo, f.produto_nome);
@@ -572,7 +572,7 @@ async function produtosDaSessao(supabase, sessao, pagas) {
       ativas: fichasAtivas,
       recebidas_informadas: (fichas || []).some(f => f.tipo === "recebida"),
       sobra_contada: temSobra,
-      lancamentos: (fichas || []).filter(f => f.tipo === "recebida").map(f => ({ produto_nome: f.produto_nome || f.produto_codigo, quantidade: f.quantidade, em: f.created_at, por: f.lancador_nome }))
+      lancamentos: (fichas || []).filter(f => f.tipo === "recebida").map(f => ({ id: f.id, produto_nome: f.produto_nome || f.produto_codigo, quantidade: f.quantidade, em: f.created_at, por: f.lancador_nome }))
     }
   };
 }
@@ -759,6 +759,12 @@ function registrarRotasVendas(app, deps) {
     if (!Number.isFinite(numero) || numero < 1 || numero > 99) {
       return res.status(400).json({ sucesso: false, erro: "Informe o número do caixa (1 a 99)." });
     }
+    /* fichas preparadas pelo administrador para este número: sem elas o caixa não abre
+       (se o SQL 2026-12-03 ainda não foi rodado, segue como antes) */
+    const prep = await fichasPreparadas(numero);
+    if (prep.ativa && !prep.lista.length) {
+      return res.status(409).json({ sucesso: false, sem_fichas: true, erro: `O administrador ainda não entregou as fichas para o Caixa ${numero}. Peça para ele lançar em Caixas → Entregar fichas.` });
+    }
     const { data: ocupado } = await supabase
       .from("caixa_sessoes")
       .select("id,usuario_nome")
@@ -781,22 +787,31 @@ function registrarRotasVendas(app, deps) {
       console.error("[CAIXA] erro abrir:", error);
       return res.status(500).json({ sucesso: false, erro: "Erro ao abrir o caixa." });
     }
-    /* fichas que o operador recebeu para trabalhar (opcional) */
-    const fichas = await lerFichasInformadas(supabase, req.body?.fichas);
-    const gf = await gravarFichas(supabase, data.id, "recebida", fichas, u.nome);
-    return res.json({ sucesso: true, sessao: data, aviso: gf.aviso || null });
+    /* as fichas preparadas pelo administrador passam a ser deste turno */
+    let aviso = null;
+    if (prep.lista.length) {
+      const { data: usadas } = await supabase.from("caixa_fichas_preparadas")
+        .update({ usado_sessao_id: data.id }).in("id", prep.lista.map(x => x.id)).is("usado_sessao_id", null).select("*");
+      const gf = await gravarFichas(supabase, data.id, "recebida",
+        (usadas || []).map(x => ({ codigo: x.produto_codigo, nome: x.produto_nome, quantidade: x.quantidade })),
+        `${(usadas && usadas[0] && usadas[0].preparado_por) || "administrador"} → ${u.nome}`);
+      aviso = gf.aviso || null;
+    }
+    return res.json({ sucesso: true, sessao: data, aviso });
   });
 
-  /* recebeu mais fichas durante o turno */
-  app.post("/caixa/fichas", ...acessoCaixa, async (req, res) => {
-    const u = usuarioDaReq(req);
-    const sessao = await sessaoAberta(u.id);
-    if (!sessao) return res.status(400).json({ sucesso: false, erro: "Abra o caixa primeiro." });
-    const fichas = (await lerFichasInformadas(supabase, req.body?.fichas)).filter(f => f.quantidade > 0);
-    if (!fichas.length) return res.status(400).json({ sucesso: false, erro: "Informe a quantidade de pelo menos uma ficha." });
-    const gf = await gravarFichas(supabase, sessao.id, "recebida", fichas, u.nome);
-    if (!gf.ok) return res.status(500).json({ sucesso: false, erro: gf.aviso });
-    return res.json({ sucesso: true });
+  /* fichas que o administrador preparou para um número de caixa (o operador confere antes de abrir) */
+  async function fichasPreparadas(numero) {
+    const { data, error } = await supabase.from("caixa_fichas_preparadas")
+      .select("*").eq("caixa_numero", numero).is("usado_sessao_id", null).order("id");
+    if (error) return { ativa: false, lista: [] };
+    return { ativa: true, lista: data || [] };
+  }
+  app.get("/caixa/fichas-preparadas", ...acessoCaixa, async (req, res) => {
+    const numero = Math.floor(Number(req.query.numero));
+    if (!(numero >= 1 && numero <= 99)) return res.status(400).json({ sucesso: false, erro: "Número do caixa inválido." });
+    const p = await fichasPreparadas(numero);
+    return res.json({ sucesso: true, ativa: p.ativa, fichas: p.lista.map(x => ({ codigo: x.produto_codigo, nome: x.produto_nome, quantidade: x.quantidade, por: x.preparado_por, em: x.created_at })) });
   });
 
   app.post("/caixa/movimento", ...acessoCaixa, async (req, res) => {
@@ -1175,8 +1190,52 @@ function registrarRotasVendas(app, deps) {
     return res.json({ sucesso: true, ...resumo });
   });
 
+  /* ---------- ENTREGA DE FICHAS PELO ADMINISTRADOR ---------- */
+  app.get("/admin/caixas/fichas/produtos", exigirPagina("caixas"), async (req, res) => {
+    const { data, error } = await supabase.from("produtos").select("codigo,nome").eq("ativo", true).order("ordem", { ascending: true });
+    if (error) return res.status(500).json({ sucesso: false, erro: "Erro ao carregar produtos." });
+    return res.json({ sucesso: true, produtos: data || [] });
+  });
+  /* fichas preparadas e ainda não usadas (caixa não aberto) */
+  app.get("/admin/caixas/fichas/preparadas", exigirPagina("caixas"), async (req, res) => {
+    const { data, error } = await supabase.from("caixa_fichas_preparadas").select("*").is("usado_sessao_id", null).order("caixa_numero").order("id");
+    if (error) return res.json({ sucesso: true, ativa: false, preparadas: [] });
+    return res.json({ sucesso: true, ativa: true, preparadas: data || [] });
+  });
+  app.post("/admin/caixas/fichas/preparar", exigirPagina("caixas_fichas"), async (req, res) => {
+    const adm = usuarioDaReq(req);
+    const numero = Math.floor(Number(req.body?.numero));
+    if (!(numero >= 1 && numero <= 99)) return res.status(400).json({ sucesso: false, erro: "Informe o número do caixa (1 a 99)." });
+    const fichas = (await lerFichasInformadas(supabase, req.body?.fichas)).filter(f => f.quantidade > 0);
+    if (!fichas.length) return res.status(400).json({ sucesso: false, erro: "Informe a quantidade de pelo menos uma ficha." });
+    /* caixa já aberto com esse número: entra direto no turno dele */
+    const { data: aberto } = await supabase.from("caixa_sessoes").select("id").eq("status", "aberto").eq("numero", numero).maybeSingle();
+    if (aberto) {
+      const gf = await gravarFichas(supabase, aberto.id, "recebida", fichas, adm.nome + " (admin)");
+      if (!gf.ok) return res.status(500).json({ sucesso: false, erro: gf.aviso });
+      return res.json({ sucesso: true, no_turno: true });
+    }
+    const { error } = await supabase.from("caixa_fichas_preparadas").insert(fichas.map(f => ({
+      caixa_numero: numero, produto_codigo: f.codigo, produto_nome: f.nome, quantidade: f.quantidade, preparado_por: adm.nome
+    })));
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível gravar (rode o SQL 2026-12-03-caixa-fichas.sql)." });
+    return res.json({ sucesso: true });
+  });
+  app.post("/admin/caixas/fichas/preparadas/:id/excluir", exigirPagina("caixas_fichas"), async (req, res) => {
+    const { error } = await supabase.from("caixa_fichas_preparadas").delete().eq("id", Number(req.params.id)).is("usado_sessao_id", null);
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível excluir." });
+    return res.json({ sucesso: true });
+  });
+  /* corrigir: apagar um lançamento de fichas recebidas de um turno */
+  app.post("/admin/caixas/:id/fichas/:fichaId/excluir", exigirPagina("caixas_fichas"), async (req, res) => {
+    const { error } = await supabase.from("caixa_fichas").delete()
+      .eq("id", Number(req.params.fichaId)).eq("sessao_id", Number(req.params.id)).eq("tipo", "recebida");
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível excluir." });
+    return res.json({ sucesso: true });
+  });
+
   /* administrador lança fichas de um caixa (recebidas ou sobra contada), mesmo depois de fechado */
-  app.post("/admin/caixas/:id/fichas", exigirPagina("caixas_fechar"), async (req, res) => {
+  app.post("/admin/caixas/:id/fichas", exigirPagina("caixas_fichas", "caixas_fechar"), async (req, res) => {
     const adm = usuarioDaReq(req);
     const { data: sessao } = await supabase.from("caixa_sessoes").select("id").eq("id", Number(req.params.id)).maybeSingle();
     if (!sessao) return res.status(404).json({ sucesso: false, erro: "Caixa não encontrado." });
