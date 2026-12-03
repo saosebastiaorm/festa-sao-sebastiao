@@ -518,7 +518,87 @@ function montarPagamentosCaixa(body, total) {
 /* ---------------------------------------------------------------------
    CAIXA — resumo de uma sessão
 --------------------------------------------------------------------- */
-async function resumoSessaoCaixa(supabase, sessao) {
+/* ---------------------------------------------------------------------
+   FICHAS DO CAIXA (SQL 2026-12-03-caixa-fichas.sql)
+   Por produto: vendidas, entregues no caixa, pendentes (Retirada),
+   recebidas e sobra contada. Conta que tem que bater:
+     recebidas − entregues no caixa = sobra
+--------------------------------------------------------------------- */
+async function produtosDaSessao(supabase, sessao, pagas) {
+  const porCodigo = new Map();
+  const linha = (codigo, nome) => {
+    let l = porCodigo.get(codigo);
+    if (!l) porCodigo.set(codigo, l = { codigo, nome: nome || codigo, vendidas: 0, valor: 0, entregues_caixa: 0, pendentes: 0, recebidas: 0, sobra: null });
+    if (nome && l.nome === codigo) l.nome = nome;
+    return l;
+  };
+  const ids = pagas.map(v => v.id);
+  if (ids.length) {
+    const { data: itens } = await supabase.from("pedido_itens")
+      .select("id,pedido_id,produto_codigo,produto_nome,preco_unitario,quantidade,quantidade_entregue")
+      .in("pedido_id", ids).limit(10000);
+    const { data: entregas } = await supabase.from("pedido_entregas")
+      .select("pedido_item_id,quantidade,origem").in("pedido_id", ids).eq("origem", "caixa").limit(10000);
+    const itemPor = new Map((itens || []).map(i => [i.id, i]));
+    for (const i of itens || []) {
+      const l = linha(i.produto_codigo, i.produto_nome);
+      l.vendidas += Number(i.quantidade || 0);
+      l.valor = arred(l.valor + Number(i.preco_unitario || 0) * Number(i.quantidade || 0));
+      l.pendentes += Math.max(0, Number(i.quantidade || 0) - Number(i.quantidade_entregue || 0));
+    }
+    for (const e of entregas || []) {
+      const i = itemPor.get(e.pedido_item_id);
+      if (i) linha(i.produto_codigo, i.produto_nome).entregues_caixa += Number(e.quantidade || 0);
+    }
+  }
+  let fichasAtivas = true, temSobra = false;
+  const { data: fichas, error } = await supabase.from("caixa_fichas")
+    .select("tipo,produto_codigo,produto_nome,quantidade,created_at,lancador_nome").eq("sessao_id", sessao.id).order("id");
+  if (error) fichasAtivas = false;
+  for (const f of fichas || []) {
+    const l = linha(f.produto_codigo, f.produto_nome);
+    if (f.tipo === "recebida") l.recebidas += Number(f.quantidade || 0);
+    else if (f.tipo === "sobra") { l.sobra = (l.sobra || 0) + Number(f.quantidade || 0); temSobra = true; }
+  }
+  const produtos = [...porCodigo.values()].map(l => {
+    const esperado = l.recebidas - l.entregues_caixa;
+    /* produto sem ficha recebida nem contada: fora da conferência (não controlado por ficha) */
+    const controlado = l.recebidas > 0 || l.sobra !== null;
+    return { ...l, controlado, sobra_esperada: esperado, diferenca: temSobra && controlado ? (l.sobra || 0) - esperado : null };
+  }).sort((a, b) => String(a.nome).localeCompare(String(b.nome), "pt-BR"));
+  return {
+    produtos,
+    fichas: {
+      ativas: fichasAtivas,
+      recebidas_informadas: (fichas || []).some(f => f.tipo === "recebida"),
+      sobra_contada: temSobra,
+      lancamentos: (fichas || []).filter(f => f.tipo === "recebida").map(f => ({ produto_nome: f.produto_nome || f.produto_codigo, quantidade: f.quantidade, em: f.created_at, por: f.lancador_nome }))
+    }
+  };
+}
+
+/* fichas vindas da tela: [{codigo, quantidade}] → linhas válidas, com o nome do produto */
+async function lerFichasInformadas(supabase, lista) {
+  const brutas = (Array.isArray(lista) ? lista : []).slice(0, 100)
+    .map(x => ({ codigo: String(x?.codigo || "").trim().slice(0, 40), quantidade: Math.floor(Number(x?.quantidade)) }))
+    .filter(x => x.codigo && Number.isFinite(x.quantidade) && x.quantidade >= 0 && x.quantidade <= 100000);
+  if (!brutas.length) return [];
+  const { data: prods } = await supabase.from("produtos").select("codigo,nome").in("codigo", brutas.map(x => x.codigo));
+  const nome = new Map((prods || []).map(p => [p.codigo, p.nome]));
+  return brutas.filter(x => nome.has(x.codigo)).map(x => ({ ...x, nome: nome.get(x.codigo) }));
+}
+async function gravarFichas(supabase, sessaoId, tipo, fichas, quem) {
+  if (!fichas.length) return { ok: true };
+  if (tipo === "sobra") await supabase.from("caixa_fichas").delete().eq("sessao_id", sessaoId).eq("tipo", "sobra");
+  const linhas = fichas.filter(f => tipo === "sobra" || f.quantidade > 0)
+    .map(f => ({ sessao_id: sessaoId, tipo, produto_codigo: f.codigo, produto_nome: f.nome, quantidade: f.quantidade, lancador_nome: quem || null }));
+  if (!linhas.length) return { ok: true };
+  const { error } = await supabase.from("caixa_fichas").insert(linhas);
+  if (error) { console.error("[CAIXA] fichas:", error.message); return { ok: false, aviso: "As fichas não foram gravadas (rode o SQL 2026-12-03-caixa-fichas.sql)." }; }
+  return { ok: true };
+}
+
+async function resumoSessaoCaixa(supabase, sessao, opcoes = {}) {
 
   const { data: vendas } = await supabase
     .from("pedidos")
@@ -562,8 +642,10 @@ async function resumoSessaoCaixa(supabase, sessao) {
   const sangrias = arred((movimentos || []).filter(m => m.tipo === "sangria").reduce((s, m) => s + Number(m.valor), 0));
   const suprimentos = arred((movimentos || []).filter(m => m.tipo === "suprimento").reduce((s, m) => s + Number(m.valor), 0));
   const dinheiroEsperado = arred(Number(sessao.troco_inicial || 0) + totalDinheiro + suprimentos - sangrias);
+  const extra = opcoes.produtos ? await produtosDaSessao(supabase, sessao, pagas) : {};
 
   return {
+    ...extra,
     sessao,
     vendas: vendas || [],
     movimentos: movimentos || [],
@@ -659,7 +741,7 @@ function registrarRotasVendas(app, deps) {
     const u = usuarioDaReq(req);
     const sessao = await sessaoAberta(u.id);
     if (!sessao) return res.json({ sucesso: true, aberta: false, operador: u.nome, papel: req.papelUsuario });
-    const resumo = await resumoSessaoCaixa(supabase, sessao);
+    const resumo = await resumoSessaoCaixa(supabase, sessao, { produtos: req.query.produtos === "1" });
     return res.json({ sucesso: true, aberta: true, operador: u.nome, papel: req.papelUsuario, ...resumo });
   });
 
@@ -699,7 +781,22 @@ function registrarRotasVendas(app, deps) {
       console.error("[CAIXA] erro abrir:", error);
       return res.status(500).json({ sucesso: false, erro: "Erro ao abrir o caixa." });
     }
-    return res.json({ sucesso: true, sessao: data });
+    /* fichas que o operador recebeu para trabalhar (opcional) */
+    const fichas = await lerFichasInformadas(supabase, req.body?.fichas);
+    const gf = await gravarFichas(supabase, data.id, "recebida", fichas, u.nome);
+    return res.json({ sucesso: true, sessao: data, aviso: gf.aviso || null });
+  });
+
+  /* recebeu mais fichas durante o turno */
+  app.post("/caixa/fichas", ...acessoCaixa, async (req, res) => {
+    const u = usuarioDaReq(req);
+    const sessao = await sessaoAberta(u.id);
+    if (!sessao) return res.status(400).json({ sucesso: false, erro: "Abra o caixa primeiro." });
+    const fichas = (await lerFichasInformadas(supabase, req.body?.fichas)).filter(f => f.quantidade > 0);
+    if (!fichas.length) return res.status(400).json({ sucesso: false, erro: "Informe a quantidade de pelo menos uma ficha." });
+    const gf = await gravarFichas(supabase, sessao.id, "recebida", fichas, u.nome);
+    if (!gf.ok) return res.status(500).json({ sucesso: false, erro: gf.aviso });
+    return res.json({ sucesso: true });
   });
 
   app.post("/caixa/movimento", ...acessoCaixa, async (req, res) => {
@@ -734,6 +831,10 @@ function registrarRotasVendas(app, deps) {
         pendentes_pix: resumo.totais.pendentes_pix
       });
     }
+
+    /* fichas que sobraram (contadas na gaveta) */
+    const sobra = await lerFichasInformadas(supabase, req.body?.fichas_sobra);
+    if (sobra.length) await gravarFichas(supabase, sessao.id, "sobra", sobra, u.nome);
 
     const dinheiroContado = arred(contado);
     const atualizacao = {
@@ -1070,8 +1171,21 @@ function registrarRotasVendas(app, deps) {
   app.get("/admin/caixas/:id", exigirPagina("caixas"), async (req, res) => {
     const { data: sessao } = await supabase.from("caixa_sessoes").select("*").eq("id", Number(req.params.id)).maybeSingle();
     if (!sessao) return res.status(404).json({ sucesso: false, erro: "Caixa não encontrado." });
-    const resumo = await resumoSessaoCaixa(supabase, sessao);
+    const resumo = await resumoSessaoCaixa(supabase, sessao, { produtos: true });
     return res.json({ sucesso: true, ...resumo });
+  });
+
+  /* administrador lança fichas de um caixa (recebidas ou sobra contada), mesmo depois de fechado */
+  app.post("/admin/caixas/:id/fichas", exigirPagina("caixas_fechar"), async (req, res) => {
+    const adm = usuarioDaReq(req);
+    const { data: sessao } = await supabase.from("caixa_sessoes").select("id").eq("id", Number(req.params.id)).maybeSingle();
+    if (!sessao) return res.status(404).json({ sucesso: false, erro: "Caixa não encontrado." });
+    const tipo = req.body?.tipo === "sobra" ? "sobra" : "recebida";
+    const fichas = await lerFichasInformadas(supabase, req.body?.fichas);
+    if (!fichas.length) return res.status(400).json({ sucesso: false, erro: "Informe as quantidades." });
+    const gf = await gravarFichas(supabase, sessao.id, tipo, fichas, adm.nome + " (admin)");
+    if (!gf.ok) return res.status(500).json({ sucesso: false, erro: gf.aviso });
+    return res.json({ sucesso: true });
   });
 
   /* administrador fecha o caixa de outra pessoa (operador esqueceu aberto, etc.) */
@@ -1097,6 +1211,9 @@ function registrarRotasVendas(app, deps) {
         pendentes_pix: resumo.totais.pendentes_pix
       });
     }
+
+    const sobraAdm = await lerFichasInformadas(supabase, req.body?.fichas_sobra);
+    if (sobraAdm.length) await gravarFichas(supabase, sessao.id, "sobra", sobraAdm, adm.nome);
 
     const contado = contadoInformado ? arred(req.body.dinheiro_contado) : null;
     const { data, error } = await supabase.from("caixa_sessoes").update({
@@ -1176,6 +1293,8 @@ function registrarRotasVendas(app, deps) {
 }
 
 module.exports = {
+  produtosDaSessao,
+  lerFichasInformadas,
   TERMO_VERSAO,
   arred,
   montarItensDoCarrinho,
