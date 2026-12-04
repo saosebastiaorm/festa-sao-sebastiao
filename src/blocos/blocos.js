@@ -84,6 +84,19 @@ async function gravarFuncao(supabase, responsavelId, funcao) {
   if (error) console.error("[BLOCOS] não gravou a função (rode o SQL 2026-10-31-funcao-responsavel.sql):", error.message);
 }
 
+/* observação de quem recebeu (digitada na tela de entrega): só grava se foi informada;
+   se a pessoa já tinha observação, acrescenta no fim (não apaga a antiga) */
+async function gravarObservacao(supabase, responsavelId, observacao) {
+  const o = texto(observacao, 300);
+  if (!responsavelId || !o) return;
+  const { data: atual } = await supabase.from("blocos_responsaveis").select("observacao").eq("id", Number(responsavelId)).maybeSingle();
+  const antes = String(atual?.observacao || "").trim();
+  if (antes && antes.toLowerCase().includes(o.toLowerCase())) return;
+  const nova = (antes ? antes + " · " + o : o).slice(0, 300);
+  const { error } = await supabase.from("blocos_responsaveis").update({ observacao: nova }).eq("id", Number(responsavelId));
+  if (error) console.error("[BLOCOS] não gravou a observação:", error.message);
+}
+
 const UUID_OP = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /* ---------------------------------------------------------------------
@@ -183,6 +196,7 @@ async function executarEntrega(supabase, b, lancador, opcoes = {}) {
     if (eD) console.error("[BLOCOS] não gravou a data da entrega:", eD.message);
   }
   await gravarFuncao(supabase, data && data.responsavel_id, r.funcao);
+  await gravarObservacao(supabase, data && data.responsavel_id, r.observacao);
   if (vendedorLigar && data && data.responsavel_id) {
     const { error: eLig } = await supabase.from("blocos_responsaveis").update({ vendedor_id: vendedorLigar }).eq("id", data.responsavel_id);
     if (eLig) console.error("[BLOCOS] não ligou o vendedor ao responsável:", eLig.message);
@@ -727,6 +741,7 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     });
     if (error) return falha(res, error, "Erro ao confirmar a entrega.", 409);
     await gravarFuncao(supabase, data && data.responsavel_id, r.funcao);
+    await gravarObservacao(supabase, data && data.responsavel_id, r.observacao);
     if (dEnt.iso && entregas.length) {
       const { error: eD } = await supabase.from("blocos_entregas").update({ entregue_em: dEnt.iso }).in("id", entregas);
       if (eD) console.error("[BLOCOS] não gravou a data da entrega:", eD.message);
