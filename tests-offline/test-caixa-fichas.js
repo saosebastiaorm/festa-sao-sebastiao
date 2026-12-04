@@ -42,6 +42,10 @@ const sb = { from: tb => { const f = []; const q = {
   t('contou: falta 1 espeto', r.produtos.find(p => p.codigo === 'ESP').diferenca === -1);
   t('contou: água bateu', r.produtos.find(p => p.codigo === 'AGUA').diferenca === 0);
   t('refri sem ficha recebida nem contada: fora da conferência', r.produtos.find(p => p.codigo === 'REF').diferenca === null && r.produtos.find(p => p.codigo === 'REF').controlado === false);
+  T.caixa_sem_ficha = [{ sessao_id: 5, produto_codigo: 'REF', produto_nome: 'Refri', quantidade: 1 }];
+  r = await produtosDaSessao(sb, { id: 5 }, [{ id: 10 }, { id: 11 }]);
+  t('vendas sem ficha aparecem no relatório', r.produtos.find(p => p.codigo === 'REF').sem_ficha === 1 && r.produtos.find(p => p.codigo === 'ESP').sem_ficha === 0);
+  t('saldo de fichas = recebidas − entregues (nunca negativo)', r.produtos.find(p => p.codigo === 'ESP').saldo === 56 && r.produtos.find(p => p.codigo === 'REF').saldo === 0);
   semTabela = true;
   r = await produtosDaSessao(sb, { id: 5 }, [{ id: 10 }]);
   t('sem o SQL: continua funcionando, avisa', r.fichas.ativas === false && r.produtos.length === 2);

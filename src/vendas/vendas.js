@@ -560,11 +560,14 @@ async function produtosDaSessao(supabase, sessao, pagas) {
     if (f.tipo === "recebida") l.recebidas += Number(f.quantidade || 0);
     else if (f.tipo === "sobra") { l.sobra = (l.sobra || 0) + Number(f.quantidade || 0); temSobra = true; }
   }
+  /* vendas sem ficha (SQL 2026-12-05) */
+  const { data: semF } = await supabase.from("caixa_sem_ficha").select("produto_codigo,produto_nome,quantidade").eq("sessao_id", sessao.id);
+  for (const x of semF || []) { const l = linha(x.produto_codigo, x.produto_nome); l.sem_ficha = (l.sem_ficha || 0) + Number(x.quantidade || 0); }
   const produtos = [...porCodigo.values()].map(l => {
     const esperado = l.recebidas - l.entregues_caixa;
     /* produto sem ficha recebida nem contada: fora da conferência (não controlado por ficha) */
     const controlado = l.recebidas > 0 || l.sobra !== null;
-    return { ...l, controlado, sobra_esperada: esperado, diferenca: temSobra && controlado ? (l.sobra || 0) - esperado : null };
+    return { ...l, sem_ficha: l.sem_ficha || 0, saldo: Math.max(0, esperado), controlado, sobra_esperada: esperado, diferenca: temSobra && controlado ? (l.sobra || 0) - esperado : null };
   }).sort((a, b) => String(a.nome).localeCompare(String(b.nome), "pt-BR"));
   return {
     produtos,
@@ -1065,7 +1068,48 @@ function registrarRotasVendas(app, deps) {
 
     const r = await registrarEntrega(supabase, pedido, lista, u, "caixa");
     if (r.erro) return { erro: r.erro };
-    return r.resultado;
+    /* entregou mais do que o caixa tinha de ficha: anota como venda sem ficha */
+    let semFicha = [];
+    try { semFicha = await registrarSemFicha(pedido, lista, itensPedido || [], u); }
+    catch (e) { console.error("[CAIXA] sem ficha:", e.message); }
+    return semFicha.length ? { ...(r.resultado || {}), sem_ficha: semFicha } : r.resultado;
+  }
+
+  /* recebidas − entregues no caixa (já contando esta entrega): o que passou
+     do saldo é "vendido sem ficha" (SQL 2026-12-05-caixa-sem-ficha.sql) */
+  async function registrarSemFicha(pedido, lista, itensPedido, u) {
+    if (!pedido.caixa_sessao_id) return [];
+    const { data: fichas, error: ef } = await supabase.from("caixa_fichas")
+      .select("produto_codigo,quantidade").eq("sessao_id", pedido.caixa_sessao_id).eq("tipo", "recebida");
+    if (ef) return [];                                   /* controle de fichas não instalado */
+    const recebidas = {};
+    (fichas || []).forEach(f => { recebidas[f.produto_codigo] = (recebidas[f.produto_codigo] || 0) + Number(f.quantidade || 0); });
+    const { data: vendas } = await supabase.from("pedidos").select("id").eq("caixa_sessao_id", pedido.caixa_sessao_id).limit(10000);
+    const ids = (vendas || []).map(v => v.id);
+    const { data: itensSessao } = await supabase.from("pedido_itens").select("id,produto_codigo,produto_nome").in("pedido_id", ids.length ? ids : [0]).limit(10000);
+    const { data: entregas } = await supabase.from("pedido_entregas").select("pedido_item_id,quantidade").in("pedido_id", ids.length ? ids : [0]).eq("origem", "caixa").limit(10000);
+    const itemPor = new Map((itensSessao || []).map(i => [i.id, i]));
+    const entregues = {};
+    (entregas || []).forEach(e => { const i = itemPor.get(e.pedido_item_id); if (i) entregues[i.produto_codigo] = (entregues[i.produto_codigo] || 0) + Number(e.quantidade || 0); });
+    /* o que saiu agora, por produto */
+    const agora = {};
+    const nomes = {};
+    lista.forEach(x => {
+      const i = itensPedido.find(y => y.id === x.item_id) || itemPor.get(x.item_id);
+      if (!i) return;
+      agora[i.produto_codigo] = (agora[i.produto_codigo] || 0) + Number(x.quantidade || 0);
+      nomes[i.produto_codigo] = (itemPor.get(x.item_id) || {}).produto_nome || i.produto_nome || i.produto_codigo;
+    });
+    const linhas = [];
+    for (const [cod, qtd] of Object.entries(agora)) {
+      const excesso = Math.max(0, (entregues[cod] || 0) - (recebidas[cod] || 0));
+      const semFicha = Math.min(qtd, excesso);
+      if (semFicha > 0) linhas.push({ sessao_id: pedido.caixa_sessao_id, pedido_id: pedido.id, codigo_pedido: pedido.codigo_pedido, produto_codigo: cod, produto_nome: nomes[cod], quantidade: semFicha, operador_nome: u && u.nome || null });
+    }
+    if (!linhas.length) return [];
+    const { error } = await supabase.from("caixa_sem_ficha").insert(linhas);
+    if (error) console.error("[CAIXA] não gravou venda sem ficha (rode o SQL 2026-12-05-caixa-sem-ficha.sql):", error.message);
+    return linhas.map(l => ({ codigo: l.produto_codigo, nome: l.produto_nome, quantidade: l.quantidade }));
   }
 
   function limparPedidoCaixa(p) {
