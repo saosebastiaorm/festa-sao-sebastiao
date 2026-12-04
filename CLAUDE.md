@@ -9,6 +9,7 @@ contexto completo do projeto (festa 24/01/2027, Rolim de Moura/RO), cartelas, Pi
 - Banco: o Marcos roda os SQL de `database/` no Supabase (SQL Editor). Nunca rode SQL em produção; crie o arquivo `database/AAAA-MM-DD-nome.sql` (pode rodar de novo sem estragar) e avise.
 - Segredos (`.env`, `certs/`) NÃO estão no repositório e nunca devem aparecer em chat, commit ou log. Sem eles não dá para subir o servidor de verdade: use os testes abaixo (usam banco simulado).
 - Deploy: o Render publica a partir do `main`. Depois de publicar, confira se propagou.
+- **Publicar sempre (autorização permanente do Marcos, 04/12/2026):** depois de testar, commitar e enviar para o branch de trabalho, publique direto no `main` (frontend → Vercel, backend → Render) **sem perguntar "posso publicar?"**, confira se propagou e avise: "Publicado". Exceção: se a mudança depender de SQL novo, publique mesmo assim só se não quebrar nada sem o SQL; senão, mande o SQL e publique quando o Marcos disser que rodou.
 - Frontend e backend são repositórios separados: mudança que mexe nos dois precisa de dois commits/pushes (backend primeiro, depois frontend).
 
 ## Estrutura
