@@ -1298,6 +1298,41 @@ function registrarRotasVendas(app, deps) {
     return res.json({ sucesso: true });
   });
 
+  /* EXCLUIR CAIXA DE TESTE (somente administrador; caixa já fechado).
+     Apaga o turno com vendas, sangrias, fichas e chamados; guarda cópia em
+     caixas_excluidos (SQL 2026-12-04-excluir-caixa.sql). */
+  async function excluirCaixa(id, motivo, adm) {
+    const { data, error } = await supabase.rpc("fpss_excluir_caixa", { p_sessao_id: id, p_motivo: motivo, p_usuario_nome: adm.nome });
+    if (error) {
+      const faltaSql = error.code === "PGRST202" || /fpss_excluir_(caixa|pedido)/.test(String(error.message || ""));
+      return { erro: faltaSql ? "Falta rodar no Supabase os SQL 2026-12-03-excluir-pedidos.sql e 2026-12-04-excluir-caixa.sql." : (error.message || "Erro ao excluir o caixa.") };
+    }
+    return { ok: true, ...data };
+  }
+  app.post("/admin/caixas/:id/excluir", exigirPagina("caixas"), async (req, res) => {
+    if (req.papelUsuario !== "admin") return res.status(403).json({ sucesso: false, erro: "Somente o administrador pode excluir caixas." });
+    const motivo = sanitizarTexto(req.body?.motivo, 200);
+    if (!motivo || motivo.length < 3) return res.status(400).json({ sucesso: false, erro: "Informe o motivo (ex.: teste)." });
+    const r = await excluirCaixa(Number(req.params.id), motivo, usuarioDaReq(req));
+    if (r.erro) return res.status(400).json({ sucesso: false, erro: r.erro });
+    return res.json({ sucesso: true, ...r });
+  });
+  /* zerar: exclui TODOS os caixas já fechados (para começar a festa sem os testes) */
+  app.post("/admin/caixas/excluir-fechados", exigirPagina("caixas"), async (req, res) => {
+    if (req.papelUsuario !== "admin") return res.status(403).json({ sucesso: false, erro: "Somente o administrador pode excluir caixas." });
+    if (String(req.body?.confirmacao || "").trim().toUpperCase() !== "ZERAR") return res.status(400).json({ sucesso: false, erro: "Digite ZERAR para confirmar." });
+    const motivo = sanitizarTexto(req.body?.motivo, 200) || "Limpeza dos testes";
+    const { data: fechados, error } = await supabase.from("caixa_sessoes").select("id").neq("status", "aberto").order("id").limit(500);
+    if (error) return res.status(500).json({ sucesso: false, erro: "Erro ao listar os caixas." });
+    let caixas = 0, vendas = 0;
+    for (const c of fechados || []) {
+      const r = await excluirCaixa(c.id, motivo, usuarioDaReq(req));
+      if (r.erro) return res.status(400).json({ sucesso: false, erro: r.erro, excluidos_antes_do_erro: caixas });
+      caixas++; vendas += Number(r.vendas_excluidas || 0);
+    }
+    return res.json({ sucesso: true, caixas_excluidos: caixas, vendas_excluidas: vendas });
+  });
+
   /* administrador fecha o caixa de outra pessoa (operador esqueceu aberto, etc.) */
   app.post("/admin/caixas/:id/fechar", exigirPagina("caixas_fechar"), async (req, res) => {
     const adm = usuarioDaReq(req);
