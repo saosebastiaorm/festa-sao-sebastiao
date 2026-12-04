@@ -558,6 +558,7 @@ async function produtosDaSessao(supabase, sessao, pagas) {
   for (const f of fichas || []) {
     const l = linha(f.produto_codigo, f.produto_nome);
     if (f.tipo === "recebida") l.recebidas += Number(f.quantidade || 0);
+    else if (f.tipo === "retirada") l.recebidas -= Number(f.quantidade || 0);   /* SQL 2026-12-06 */
     else if (f.tipo === "sobra") { l.sobra = (l.sobra || 0) + Number(f.quantidade || 0); temSobra = true; }
   }
   /* vendas sem ficha (SQL 2026-12-05) */
@@ -575,7 +576,7 @@ async function produtosDaSessao(supabase, sessao, pagas) {
       ativas: fichasAtivas,
       recebidas_informadas: (fichas || []).some(f => f.tipo === "recebida"),
       sobra_contada: temSobra,
-      lancamentos: (fichas || []).filter(f => f.tipo === "recebida").map(f => ({ id: f.id, produto_nome: f.produto_nome || f.produto_codigo, quantidade: f.quantidade, em: f.created_at, por: f.lancador_nome }))
+      lancamentos: (fichas || []).filter(f => f.tipo === "recebida" || f.tipo === "retirada").map(f => ({ id: f.id, tipo: f.tipo, produto_nome: f.produto_nome || f.produto_codigo, quantidade: f.tipo === "retirada" ? -Number(f.quantidade || 0) : f.quantidade, em: f.created_at, por: f.lancador_nome }))
     }
   };
 }
@@ -1080,10 +1081,10 @@ function registrarRotasVendas(app, deps) {
   async function registrarSemFicha(pedido, lista, itensPedido, u) {
     if (!pedido.caixa_sessao_id) return [];
     const { data: fichas, error: ef } = await supabase.from("caixa_fichas")
-      .select("produto_codigo,quantidade").eq("sessao_id", pedido.caixa_sessao_id).eq("tipo", "recebida");
+      .select("produto_codigo,quantidade,tipo").eq("sessao_id", pedido.caixa_sessao_id).in("tipo", ["recebida", "retirada"]);
     if (ef) return [];                                   /* controle de fichas não instalado */
     const recebidas = {};
-    (fichas || []).forEach(f => { recebidas[f.produto_codigo] = (recebidas[f.produto_codigo] || 0) + Number(f.quantidade || 0); });
+    (fichas || []).forEach(f => { recebidas[f.produto_codigo] = (recebidas[f.produto_codigo] || 0) + (f.tipo === "retirada" ? -1 : 1) * Number(f.quantidade || 0); });
     const { data: vendas } = await supabase.from("pedidos").select("id").eq("caixa_sessao_id", pedido.caixa_sessao_id).limit(10000);
     const ids = (vendas || []).map(v => v.id);
     const { data: itensSessao } = await supabase.from("pedido_itens").select("id,produto_codigo,produto_nome").in("pedido_id", ids.length ? ids : [0]).limit(10000);
@@ -1324,7 +1325,7 @@ function registrarRotasVendas(app, deps) {
   /* corrigir: apagar um lançamento de fichas recebidas de um turno */
   app.post("/admin/caixas/:id/fichas/:fichaId/excluir", exigirPagina("caixas_fichas"), async (req, res) => {
     const { error } = await supabase.from("caixa_fichas").delete()
-      .eq("id", Number(req.params.fichaId)).eq("sessao_id", Number(req.params.id)).eq("tipo", "recebida");
+      .eq("id", Number(req.params.fichaId)).eq("sessao_id", Number(req.params.id)).in("tipo", ["recebida", "retirada"]);
     if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível excluir." });
     return res.json({ sucesso: true });
   });
@@ -1334,11 +1335,22 @@ function registrarRotasVendas(app, deps) {
     const adm = usuarioDaReq(req);
     const { data: sessao } = await supabase.from("caixa_sessoes").select("id").eq("id", Number(req.params.id)).maybeSingle();
     if (!sessao) return res.status(404).json({ sucesso: false, erro: "Caixa não encontrado." });
-    const tipo = req.body?.tipo === "sobra" ? "sobra" : "recebida";
+    const tipo = ["sobra", "retirada"].includes(req.body?.tipo) ? req.body.tipo : "recebida";
     const fichas = await lerFichasInformadas(supabase, req.body?.fichas);
     if (!fichas.length) return res.status(400).json({ sucesso: false, erro: "Informe as quantidades." });
+    if (tipo === "retirada") {
+      /* não deixa retirar mais do que o caixa ainda tem (recebidas − entregues no caixa) */
+      const { data: vendas } = await supabase.from("pedidos").select("id,status_pagamento,reembolsado_em").eq("caixa_sessao_id", sessao.id).limit(10000);
+      const pagas = (vendas || []).filter(v => v.status_pagamento === "pago" && !v.reembolsado_em);
+      const atual = await produtosDaSessao(supabase, sessao, pagas);
+      for (const f of fichas.filter(x => x.quantidade > 0)) {
+        const p = atual.produtos.find(x => x.codigo === f.codigo);
+        const tem = p ? p.recebidas - p.entregues_caixa : 0;
+        if (f.quantidade > tem) return res.status(400).json({ sucesso: false, erro: `${f.nome}: o caixa só tem ${Math.max(0, tem)} ficha(s) para retirar.` });
+      }
+    }
     const gf = await gravarFichas(supabase, sessao.id, tipo, fichas, adm.nome + " (admin)");
-    if (!gf.ok) return res.status(500).json({ sucesso: false, erro: gf.aviso });
+    if (!gf.ok) return res.status(500).json({ sucesso: false, erro: tipo === "retirada" ? "Não foi possível retirar. Rode o SQL 2026-12-06-caixa-fichas-retirada.sql no Supabase." : gf.aviso });
     return res.json({ sucesso: true });
   });
 
