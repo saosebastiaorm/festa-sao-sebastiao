@@ -935,6 +935,32 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     }
   });
 
+  /* o que a PARÓQUIA já recebeu desta pessoa e a equipe ainda não acertou
+     (botão "📥 Usar o que a paróquia lançou" no Acertar). Só leitura. */
+  app.get("/admin/blocos/responsaveis/:id/paroquia", ...base, pode("blocos_acertar"), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ sucesso: false, erro: "Pessoa inválida." });
+    const { data: recs, error } = await supabase.from("paroquia_recebimentos")
+      .select("id, created_at, lancador_nome, dinheiro, pix, cartao, a_receber, repasse_id, observacao, paroquia_recebimento_blocos(entrega_id, numero_inicial, numero_final, quantidade, vendidas, devolvidas, pagas_site, bonus_usado, ativo)")
+      .eq("responsavel_id", id).eq("cancelado", false).order("id", { ascending: true }).limit(50);
+    if (error) return res.json({ sucesso: true, recebimentos: [] });   /* tabelas da paróquia ainda não criadas */
+    const ids = [...new Set((recs || []).flatMap(r => (r.paroquia_recebimento_blocos || []).filter(b => b.ativo).map(b => b.entrega_id)))];
+    const pend = new Set();
+    if (ids.length) {
+      const { data: cs } = await supabase.from("blocos_cartelas").select("entrega_id").in("entrega_id", ids).eq("status", "com_responsavel").limit(20000);
+      (cs || []).forEach(c => pend.add(c.entrega_id));
+    }
+    const lista = (recs || []).map(r => {
+      const todos = (r.paroquia_recebimento_blocos || []).filter(b => b.ativo);
+      const blocos = todos.filter(b => pend.has(b.entrega_id));
+      return { id: r.id, em: r.created_at, por: r.lancador_nome, dinheiro: Number(r.dinheiro || 0), cartao: Number(r.cartao || 0), pix: Number(r.pix || 0),
+        repassado: !!r.repasse_id, observacao: r.observacao || null, todos_pendentes: blocos.length === todos.length,
+        blocos: blocos.map(b => ({ entrega_id: b.entrega_id, numero_inicial: b.numero_inicial, numero_final: b.numero_final, quantidade: b.quantidade,
+          vendidas: b.vendidas, devolvidas: b.devolvidas, pagas_site: b.pagas_site, bonus_usado: b.bonus_usado })) };
+    }).filter(r => r.blocos.length);
+    res.json({ sucesso: true, recebimentos: lista });
+  });
+
   /* ----------------------------- ACERTO ---------------------------- */
   app.post("/admin/blocos/acertar", ...base, pode("blocos_acertar"), async (req, res) => {
     const b = req.body || {};
