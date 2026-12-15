@@ -19,7 +19,7 @@
 ===================================================================== */
 
 const TAMANHOS = ["Infantil 1 ano", "Infantil 2 anos", "Infantil 3 anos", "Infantil 4", "Infantil 6", "Infantil 8", "Infantil 10", "Infantil 12", "Infantil 14",
-  "PP", "P", "M", "G", "GG", "XG", "EXG", "Baby look P", "Baby look M", "Baby look G", "Baby look GG", "Sem camiseta"];
+  "PP", "P", "M", "G", "GG", "XG", "EXG", "G1", "G2", "G3", "G4", "Baby look P", "Baby look M", "Baby look G", "Baby look GG", "Sem camiseta"];
 
 const txt = (v, max) => String(v ?? "").replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, max || 100);
 const fone = v => String(v ?? "").replace(/\D/g, "").slice(0, 13);
