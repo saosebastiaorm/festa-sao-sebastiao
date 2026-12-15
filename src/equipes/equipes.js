@@ -18,7 +18,7 @@
    Equipe com "proibe_menor" não aceita quem tem menos de 18 anos.
 ===================================================================== */
 
-const TAMANHOS = ["Infantil 4", "Infantil 6", "Infantil 8", "Infantil 10", "Infantil 12", "Infantil 14",
+const TAMANHOS = ["Infantil 1 ano", "Infantil 2 anos", "Infantil 3 anos", "Infantil 4", "Infantil 6", "Infantil 8", "Infantil 10", "Infantil 12", "Infantil 14",
   "PP", "P", "M", "G", "GG", "XG", "EXG", "Baby look P", "Baby look M", "Baby look G", "Baby look GG", "Sem camiseta"];
 
 const txt = (v, max) => String(v ?? "").replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, max || 100);
