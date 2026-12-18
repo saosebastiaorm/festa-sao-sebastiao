@@ -94,6 +94,48 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
     res.json({ sucesso: true, total: contatos.length, sem_telefone_valido: semTelefoneValido, avisos, contatos });
   });
 
+  /* ---- Conferência: cada comunidade da paróquia x responsável, plano dos blocos e telefone (só leitura) ---- */
+  app.get("/admin/contatos/conferir-comunidades", limite, acesso, async (req, res) => {
+    const [com, resp, entr] = await Promise.all([
+      lerTudo("blocos_comunidades", "id, ordem, nome, ativa"),
+      lerTudo("blocos_responsaveis", "id, nome, telefone, comunidade, comunidade_id"),
+      lerTudo("blocos_entregas", "responsavel_id, plano_nome, status")
+    ]);
+    const erro = com.erro || resp.erro || entr.erro;
+    if (erro) { console.error("[CONTATOS] conferir", erro); return res.status(500).json({ sucesso: false, erro: "Não foi possível ler os dados dos blocos." }); }
+    const chave = v => String(v ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
+    const planos = new Map();
+    entr.linhas.filter(e => e.status !== "cancelada" && e.plano_nome).forEach(e => {
+      if (!planos.has(e.responsavel_id)) planos.set(e.responsavel_id, new Set());
+      planos.get(e.responsavel_id).add(String(e.plano_nome).trim());
+    });
+    const porFone = new Map();
+    resp.linhas.forEach(r => { const t = normalizar(r.telefone); if (t) porFone.set(t, (porFone.get(t) || 0) + 1); });
+    const ehComunidade = p => /comunidade da par/i.test(p);
+    const linhas = [];
+    const ligados = new Set();
+    com.linhas.filter(c => c.ativa !== false).sort((a, b) => (a.ordem || 0) - (b.ordem || 0)).forEach(c => {
+      const rs = resp.linhas.filter(r => r.comunidade_id === c.id || (!r.comunidade_id && chave(r.comunidade) && chave(r.comunidade) === chave(c.nome)));
+      if (!rs.length) { linhas.push({ comunidade: c.nome, responsavel: "", telefone: "", planos: "", situacao: "sem_responsavel" }); return; }
+      rs.forEach(r => {
+        ligados.add(r.id);
+        const ps = [...(planos.get(r.id) || [])];
+        const t = normalizar(r.telefone);
+        let situacao = "ok";
+        if (!ps.length) situacao = "sem_bloco";
+        else if (!ps.some(ehComunidade)) situacao = "outro_plano";
+        else if (!t) situacao = "sem_telefone";
+        else if (porFone.get(t) > 1) situacao = "fone_repetido";
+        linhas.push({ comunidade: c.nome, responsavel: r.nome, telefone: r.telefone || "", planos: ps.join(", "), situacao });
+      });
+    });
+    /* quem recebeu no plano "Comunidade da paróquia" mas não está ligado a nenhuma comunidade da lista */
+    resp.linhas.filter(r => !ligados.has(r.id) && [...(planos.get(r.id) || [])].some(ehComunidade)).forEach(r => {
+      linhas.push({ comunidade: r.comunidade || "", responsavel: r.nome, telefone: r.telefone || "", planos: [...planos.get(r.id)].join(", "), situacao: "fora_da_lista" });
+    });
+    res.json({ sucesso: true, total_comunidades: com.linhas.filter(c => c.ativa !== false).length, linhas });
+  });
+
   /* ---- Envio de aviso um a um: marca quem já recebeu cada aviso (campanha) ---- */
   const limparCampanha = v => String(v ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
 
