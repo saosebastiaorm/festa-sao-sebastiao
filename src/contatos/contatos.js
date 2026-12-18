@@ -57,19 +57,27 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
       const t = normalizar(tel);
       if (!t) { if (String(tel ?? "").replace(/\D/g, "").length) semTelefoneValido++; return; }
       let c = mapa.get(t);
-      if (!c) { c = { telefone: t, nome: "", classes: new Set(), detalhes: new Set(), primeiro: null, ultimo: null }; mapa.set(t, c); }
+      if (!c) { c = { telefone: t, nome: "", classes: new Set(), detalhes: new Set(), planos: new Set(), primeiro: null, ultimo: null }; mapa.set(t, c); }
       const ms = quando ? new Date(quando).getTime() : NaN;
       if (Number.isFinite(ms)) { if (c.primeiro === null || ms < c.primeiro) c.primeiro = ms; if (c.ultimo === null || ms > c.ultimo) c.ultimo = ms; }
       const n = String(nome ?? "").replace(/\s+/g, " ").trim();
       if (n && n.length > c.nome.length) c.nome = n;
       c.classes.add(classe);
       if (detalhe) c.detalhes.add(String(detalhe).trim());
+      return c;
     }
     cart.linhas.forEach(r => add("compradores_cartela", r.nome_comprador, r.whatsapp_comprador, null, r.data_pagamento || r.criado_em));
     /* parceiros = quem recebeu blocos no plano "Parceria" (revendem e ficam com o dinheiro; pagamento diferente) */
     const parceirosIds = new Set(entr.linhas.filter(e => /parceria/i.test(e.plano_nome || "") && e.status !== "cancelada").map(e => e.responsavel_id));
+    /* plano de venda de cada responsável (Comunidade, Pastoral, Ambulante, Voluntário...): a tela filtra por ele */
+    const planosDe = new Map();
+    entr.linhas.filter(e => e.status !== "cancelada" && e.plano_nome).forEach(e => {
+      if (!planosDe.has(e.responsavel_id)) planosDe.set(e.responsavel_id, new Set());
+      planosDe.get(e.responsavel_id).add(String(e.plano_nome).trim());
+    });
     resp.linhas.filter(r => !r.provisorio).forEach(r => {
-      add("responsaveis_blocos", r.nome, r.telefone, r.comunidade, r.created_at);
+      const c = add("responsaveis_blocos", r.nome, r.telefone, r.comunidade, r.created_at);
+      if (c) (planosDe.get(r.id) || new Set(["Sem bloco no momento"])).forEach(p => c.planos.add(p));
       if (parceirosIds.has(r.id)) add("parceiros", r.nome, r.telefone, null, r.created_at);
     });
     vend.linhas.filter(r => r.ativo !== false).forEach(r => add("vendedores", r.nome, r.telefone, null, r.created_at));
@@ -78,7 +86,7 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
     enq.linhas.forEach(r => add("enquete", r.nome, r.whatsapp, null, r.created_at));
 
     const contatos = [...mapa.values()]
-      .map(c => ({ nome: c.nome, telefone: c.telefone, classes: [...c.classes], detalhes: [...c.detalhes].join(" · "),
+      .map(c => ({ nome: c.nome, telefone: c.telefone, classes: [...c.classes], detalhes: [...c.detalhes].join(" · "), planos: [...c.planos],
         primeiro_registro: c.primeiro ? new Date(c.primeiro).toISOString() : null, ultimo_registro: c.ultimo ? new Date(c.ultimo).toISOString() : null }))
       .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
     res.json({ sucesso: true, total: contatos.length, sem_telefone_valido: semTelefoneValido, avisos, contatos });
