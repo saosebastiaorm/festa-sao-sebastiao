@@ -66,6 +66,13 @@ function lerDataEntrega(v) {
 }
 const texto = (v, max = 200) => String(v ?? "").replace(/[<>]/g, "").trim().slice(0, max);
 const soDigitos = v => String(v ?? "").replace(/\D/g, "");
+/* telefone para gravar: só dígitos; celular sem o 9 da frente ganha o 9 ((69) 9848-8635 → 69998488635) */
+const foneCel = v => {
+  let d = soDigitos(v).slice(0, 13);
+  if (d.length === 10 && /[6-9]/.test(d[2])) d = d.slice(0, 2) + "9" + d.slice(2);
+  else if (d.length === 12 && d.startsWith("55") && /[6-9]/.test(d[4])) d = d.slice(0, 4) + "9" + d.slice(4);
+  return d;
+};
 /* número da cartela como foi digitado → id (sem o dígito verificador):
    "24194-68" → 24194 · "2419468" → 24194 · "6793" → 6793 */
 function idCartela(v) {
@@ -123,8 +130,8 @@ async function executarEntrega(supabase, b, lancador, opcoes = {}) {
   const r = b.responsavel || {};
   const comunidadeId = Number(r.comunidade_id) || null;
   let responsavel = r.id
-    ? { id: Number(r.id), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) }
-    : { nome: texto(r.nome, 100), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) };
+    ? { id: Number(r.id), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: foneCel(r.telefone), endereco: texto(r.endereco, 200) }
+    : { nome: texto(r.nome, 100), comunidade_id: comunidadeId, comunidade: texto(r.comunidade, 100), telefone: foneCel(r.telefone), endereco: texto(r.endereco, 200) };
 
   let assinatura = typeof b.assinatura === "string" ? b.assinatura : null;
   if (assinatura && (!/^data:image\/(png|jpeg);base64,/.test(assinatura) || assinatura.length > 600000)) {
@@ -596,7 +603,7 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
       nome,
       comunidade_id: comunidadeId,
       comunidade: comunidadeTxt,
-      telefone: soDigitos(b.telefone).slice(0, 13) || null,
+      telefone: foneCel(b.telefone) || null,
       endereco: texto(b.endereco, 200) || null,
       observacao: texto(b.observacao, 300) || null
     };
@@ -732,8 +739,8 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
       return res.status(400).json({ sucesso: false, erro: "Peça para a pessoa assinar com o dedo antes de confirmar." });
     }
     const responsavel = r.id
-      ? { id: Number(r.id), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) }
-      : { nome: texto(r.nome, 100), telefone: soDigitos(r.telefone).slice(0, 13), endereco: texto(r.endereco, 200) };
+      ? { id: Number(r.id), telefone: foneCel(r.telefone), endereco: texto(r.endereco, 200) }
+      : { nome: texto(r.nome, 100), telefone: foneCel(r.telefone), endereco: texto(r.endereco, 200) };
     const entregas = (Array.isArray(b.entregas) ? b.entregas : []).map(Number).filter(Number.isFinite).slice(0, 300);
     const { data, error } = await supabase.rpc("fpss_blocos_confirmar_separacao", {
       p_entregas: entregas, p_responsavel: responsavel, p_distribuidor_id: Number(b.distribuidor_id) || null,
@@ -1089,7 +1096,7 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
   function lerDistribuidor(b) {
     const nome = texto(b.nome, 80).replace(/\s+/g, " ");
     if (!nome) return { erro: "Informe o nome do distribuidor." };
-    return { dados: { nome, telefone: soDigitos(b.telefone).slice(0, 13) || null, ativo: b.ativo !== false } };
+    return { dados: { nome, telefone: foneCel(b.telefone) || null, ativo: b.ativo !== false } };
   }
 
   app.post("/admin/blocos/distribuidores", ...base, pode("blocos_cadastro"), async (req, res) => {

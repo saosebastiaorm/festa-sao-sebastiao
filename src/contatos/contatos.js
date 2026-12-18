@@ -18,6 +18,8 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
     if (d.length !== 10 && d.length !== 11) return null;
     if (d.length === 11 && d[2] !== "9") return null;      /* 11 dígitos precisam ser celular (9...) */
     if (d.length === 10 && /[2-5]/.test(d[2])) return null;  /* telefone fixo (começa com 2 a 5) não tem WhatsApp */
+    /* celular salvo no formato antigo, sem o 9 da frente: (69) 9848-8635 → (69) 99848-8635 */
+    if (d.length === 10) d = d.slice(0, 2) + "9" + d.slice(2);
     return "55" + d;
   }
 
