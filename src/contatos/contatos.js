@@ -59,7 +59,7 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
       const t = normalizar(tel);
       if (!t) { if (String(tel ?? "").replace(/\D/g, "").length) semTelefoneValido++; return; }
       let c = mapa.get(t);
-      if (!c) { c = { telefone: t, nome: "", classes: new Set(), detalhes: new Set(), planos: new Set(), primeiro: null, ultimo: null }; mapa.set(t, c); }
+      if (!c) { c = { telefone: t, nome: "", classes: new Set(), detalhes: new Set(), planos: new Set(), comunidades: new Set(), primeiro: null, ultimo: null }; mapa.set(t, c); }
       const ms = quando ? new Date(quando).getTime() : NaN;
       if (Number.isFinite(ms)) { if (c.primeiro === null || ms < c.primeiro) c.primeiro = ms; if (c.ultimo === null || ms > c.ultimo) c.ultimo = ms; }
       const n = String(nome ?? "").replace(/\s+/g, " ").trim();
@@ -80,6 +80,8 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
     resp.linhas.filter(r => !r.provisorio).forEach(r => {
       const c = add("responsaveis_blocos", r.nome, r.telefone, r.comunidade, r.created_at);
       if (c) (planosDe.get(r.id) || new Set(["Sem bloco no momento"])).forEach(p => c.planos.add(p));
+      /* nome da comunidade para a mensagem ({comunidade}); parceiro guarda o nome da empresa nesse campo, então fica de fora */
+      if (c && r.comunidade && !parceirosIds.has(r.id)) c.comunidades.add(String(r.comunidade).replace(/\s+/g, " ").trim());
       if (parceirosIds.has(r.id)) add("parceiros", r.nome, r.telefone, null, r.created_at);
     });
     vend.linhas.filter(r => r.ativo !== false).forEach(r => add("vendedores", r.nome, r.telefone, null, r.created_at));
@@ -88,7 +90,7 @@ function registrarRotasContatos(app, { supabase, exigirPagina, criarLimitador })
     enq.linhas.forEach(r => add("enquete", r.nome, r.whatsapp, null, r.created_at));
 
     const contatos = [...mapa.values()]
-      .map(c => ({ nome: c.nome, telefone: c.telefone, classes: [...c.classes], detalhes: [...c.detalhes].join(" · "), planos: [...c.planos],
+      .map(c => ({ nome: c.nome, telefone: c.telefone, classes: [...c.classes], detalhes: [...c.detalhes].join(" · "), planos: [...c.planos], comunidades: [...c.comunidades],
         primeiro_registro: c.primeiro ? new Date(c.primeiro).toISOString() : null, ultimo_registro: c.ultimo ? new Date(c.ultimo).toISOString() : null }))
       .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
     res.json({ sucesso: true, total: contatos.length, sem_telefone_valido: semTelefoneValido, avisos, contatos });
