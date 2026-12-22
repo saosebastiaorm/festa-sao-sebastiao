@@ -3886,6 +3886,79 @@ app.get("/admin/cartelas/resumo", exigirPagina("cartelas"), async (req, res) => 
 });
 
 /* =====================================================================
+   ADMIN — PREVISÃO DE PÚBLICO (respostas "vai à festa" das cartelas pagas)
+   Conta por PESSOA (CPF), não por cartela: a mesma pessoa compra várias.
+   Previsão = cartelas já distribuídas ÷ cartelas por pessoa × % de cada resposta.
+   Só leitura. Respeita o mesmo filtro de lote dos cards (?lotes=a,b).
+===================================================================== */
+app.get("/admin/cartelas/previsao-publico", exigirPagina("cartelas"), async (req, res) => {
+  try {
+    const lotes = String(req.query.lotes || "").split(",").map(l => l.trim()).filter(Boolean).slice(0, 50);
+    const POR = 1000;
+    let pagas = [];
+    for (let de = 0; de < 60000; de += POR) {
+      let q = supabase.from("cartelas").select("id,tipo,cpf_comprador,whatsapp_comprador,nome_comprador,vai_na_festa,data_pagamento")
+        .eq("status", "pago").order("id").range(de, de + POR - 1);
+      if (lotes.length) q = q.in("lote", lotes);
+      const { data, error } = await q;
+      if (error) throw error;
+      pagas = pagas.concat(data || []);
+      if (!data || data.length < POR) break;
+    }
+
+    /* pessoa = CPF (ou WhatsApp, ou nome); vale a resposta da compra mais recente */
+    const pessoas = new Map();
+    pagas.forEach(c => {
+      const chave = String(c.cpf_comprador || "").replace(/\D/g, "") || String(c.whatsapp_comprador || "").replace(/\D/g, "")
+        || String(c.nome_comprador || "").trim().toLowerCase() || "id" + c.id;
+      const p = pessoas.get(chave) || { cartelas: 0, resposta: null, quando: "" };
+      p.cartelas++;
+      const quando = String(c.data_pagamento || "");
+      if (c.vai_na_festa && quando >= p.quando) { p.resposta = c.vai_na_festa; p.quando = quando; }
+      pessoas.set(chave, p);
+    });
+    const resp = { sim: 0, talvez: 0, nao: 0, sem_resposta: 0 };
+    pessoas.forEach(p => { resp[["sim", "talvez", "nao"].includes(p.resposta) ? p.resposta : "sem_resposta"]++; });
+    const responderam = resp.sim + resp.talvez + resp.nao;
+    const cartelasPorPessoa = pessoas.size ? pagas.length / pessoas.size : 1;
+
+    /* cartelas que já estão com o público: físicas entregues em blocos (com responsável ou vendidas) + digitais pagas */
+    let fisicasDistribuidas = null;
+    {
+      const { count, error } = await supabase.from("blocos_cartelas").select("numero", { count: "exact", head: true })
+        .in("status", ["com_responsavel", "vendida"]);
+      if (!error) fisicasDistribuidas = count || 0;
+    }
+    const digitaisPagas = pagas.filter(c => c.tipo === "digital").length;
+    const fisicasPagas = pagas.length - digitaisPagas;
+    const distribuidas = Math.max(fisicasDistribuidas ?? 0, fisicasPagas) + digitaisPagas;
+    const pessoasComCartela = Math.round(distribuidas / Math.max(cartelasPorPessoa, 1));
+    const pct = k => responderam ? resp[k] / responderam : 0;
+
+    return res.json({
+      sucesso: true,
+      cartelas_pagas: pagas.length,
+      pessoas_compraram: pessoas.size,
+      respostas: resp,
+      responderam,
+      percentuais: { sim: pct("sim"), talvez: pct("talvez"), nao: pct("nao") },
+      cartelas_por_pessoa: Math.round(cartelasPorPessoa * 100) / 100,
+      cartelas_distribuidas: distribuidas,
+      fisicas_distribuidas: fisicasDistribuidas,
+      pessoas_com_cartela: pessoasComCartela,
+      previsao: {
+        sim: Math.round(pessoasComCartela * pct("sim")),
+        talvez: Math.round(pessoasComCartela * pct("talvez")),
+        nao: Math.round(pessoasComCartela * pct("nao"))
+      }
+    });
+  } catch (erro) {
+    console.error("[ERROR] PREVISAO PUBLICO:", erro);
+    return res.status(500).json({ sucesso: false, erro: "Erro ao calcular a previsão de público." });
+  }
+});
+
+/* =====================================================================
    ADMIN — LOTES DE CARTELAS (remessas)
    Cada tipo (física/digital) tem no máximo um lote ativo por vez —
    é o que a rota de compra usa pra saber qual "lote" da tabela
