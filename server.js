@@ -3944,7 +3944,8 @@ app.get("/admin/cartelas/previsao-publico", exigirPagina("cartelas"), async (req
       percentuais: { sim: pct("sim"), talvez: pct("talvez"), nao: pct("nao") },
       cartelas_por_pessoa: Math.round(cartelasPorPessoa * 100) / 100,
       cartelas_distribuidas: distribuidas,
-      fisicas_distribuidas: fisicasDistribuidas,
+      fisicas_distribuidas: Math.max(fisicasDistribuidas ?? 0, fisicasPagas),
+      digitais_distribuidas: digitaisPagas,
       pessoas_com_cartela: pessoasComCartela,
       previsao: {
         sim: Math.round(pessoasComCartela * pct("sim")),
