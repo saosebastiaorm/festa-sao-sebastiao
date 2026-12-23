@@ -13,6 +13,7 @@
 ===================================================================== */
 
 const lotesProduto = require("./lotes-produto");
+const crypto = require("crypto");
 
 const TERMO_VERSAO = "2026-10-04";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -765,7 +766,8 @@ function registrarRotasVendas(app, deps) {
     }
     /* fichas preparadas pelo administrador para este número: sem elas o caixa não abre
        (se o SQL 2026-12-03 ainda não foi rodado, segue como antes) */
-    const prep = await fichasPreparadas(numero);
+    const imp = await impressaoDoCaixa(numero);
+    const prep = imp.imprime ? { ativa: false, lista: [] } : await fichasPreparadas(numero);
     if (prep.ativa && !prep.lista.length) {
       return res.status(409).json({ sucesso: false, sem_fichas: true, erro: `O administrador ainda não entregou as fichas para o Caixa ${numero}. Peça para ele lançar em Caixas → Entregar fichas.` });
     }
@@ -781,7 +783,7 @@ function registrarRotasVendas(app, deps) {
 
     const { data, error } = await supabase
       .from("caixa_sessoes")
-      .insert([{ usuario_id: u.id, usuario_nome: u.nome, usuario_email: u.email, troco_inicial: trocoInicial, numero }])
+      .insert([{ usuario_id: u.id, usuario_nome: u.nome, usuario_email: u.email, troco_inicial: trocoInicial, numero, ...(imp.imprime ? { imprime: true } : {}) }])
       .select()
       .single();
     if (error && error.code === "23505") {
@@ -804,6 +806,93 @@ function registrarRotasVendas(app, deps) {
     return res.json({ sucesso: true, sessao: data, aviso });
   });
 
+  /* ------------- IMPRESSÃO DA FICHA (SQL 2026-12-23-caixa-impressao.sql) -------------
+     Caixa com impressão ligada: não usa fichas de papel; cada venda paga imprime
+     1 papel. A 2ª via em diante só sai com o PIN do administrador. */
+  async function impressaoDoCaixa(numero) {
+    const { data, error } = await supabase.from("caixa_impressao_config").select("imprime").eq("caixa_numero", numero).maybeSingle();
+    if (error) return { ativa: false, imprime: false };
+    return { ativa: true, imprime: !!(data && data.imprime) };
+  }
+  const hashPin = (pin, sal) => crypto.scryptSync(String(pin), sal, 32).toString("hex");
+  async function lerPin() {
+    const { data, error } = await supabase.from("caixa_config").select("valor").eq("chave", "pin_reimpressao").maybeSingle();
+    if (error || !data || !data.valor) return null;
+    const [sal, hash] = String(data.valor).split(":");
+    return sal && hash ? { sal, hash } : null;
+  }
+  const errosPin = new Map();   /* usuário → { n, ate } (5 erros = espera 10 min) */
+  function pinBloqueado(uid) { const e = errosPin.get(uid); return e && e.n >= 5 && e.ate > Date.now(); }
+  function errouPin(uid) { const e = errosPin.get(uid) || { n: 0, ate: 0 }; if (e.ate < Date.now()) e.n = 0; e.n++; e.ate = Date.now() + 10 * 60 * 1000; errosPin.set(uid, e); }
+
+  app.post("/caixa/venda/:id/impressao", ...acessoCaixa, async (req, res) => {
+    const u = usuarioDaReq(req);
+    const pedido = await buscarVendaDoCaixa(req, req.params.id);
+    if (!pedido) return res.status(404).json({ sucesso: false, erro: "Venda não encontrada." });
+    if (pedido.status_pagamento !== "pago") return res.status(400).json({ sucesso: false, erro: "A venda ainda não está paga." });
+    const { data: feitas, error } = await supabase.from("pedido_impressoes").select("via").eq("pedido_id", pedido.id).order("via", { ascending: false }).limit(1);
+    if (error) {
+      /* SQL ainda não rodou: deixa sair a 1ª via, sem registro */
+      if (req.body?.reimpressao) return res.status(503).json({ sucesso: false, erro: "A 2ª via ainda não está ativa no servidor (falta rodar o SQL 2026-12-23-caixa-impressao.sql)." });
+      return res.json({ sucesso: true, via: 1, sem_registro: true });
+    }
+    const ultima = feitas && feitas[0] ? Number(feitas[0].via) : 0;
+    let autorizado = null;
+    if (ultima >= 1) {
+      if (!req.body?.reimpressao) return res.status(409).json({ sucesso: false, ja_impressa: true, via: ultima, erro: "Esta ficha já foi impressa. Para outra via, peça a autorização do administrador." });
+      if (pinBloqueado(u.id)) return res.status(429).json({ sucesso: false, erro: "Muitas tentativas erradas. Espere 10 minutos." });
+      const pin = await lerPin();
+      if (!pin) return res.status(400).json({ sucesso: false, erro: "O administrador ainda não cadastrou o PIN da 2ª via (Caixas → Impressão)." });
+      const dado = String(req.body?.pin || "").trim();
+      const ok = dado && crypto.timingSafeEqual(Buffer.from(hashPin(dado, pin.sal), "hex"), Buffer.from(pin.hash, "hex"));
+      if (!ok) { errouPin(u.id); return res.status(403).json({ sucesso: false, erro: "PIN errado." }); }
+      errosPin.delete(u.id);
+      autorizado = "PIN do administrador";
+    }
+    const via = ultima + 1;
+    const motivo = String(req.body?.motivo || "").trim().slice(0, 200) || null;
+    const { error: ei } = await supabase.from("pedido_impressoes").insert([{ pedido_id: pedido.id, codigo_pedido: pedido.codigo_pedido, via,
+      sessao_id: pedido.caixa_sessao_id || null, impresso_por: u.nome, autorizado_por: autorizado, motivo }]);
+    if (ei) {
+      if (ei.code === "23505") return res.status(409).json({ sucesso: false, ja_impressa: true, erro: "Esta via acabou de ser impressa. Tente de novo." });
+      console.error("[CAIXA] impressão:", ei.message);
+      return res.status(500).json({ sucesso: false, erro: "Não foi possível registrar a impressão." });
+    }
+    return res.json({ sucesso: true, via, autorizado_por: autorizado });
+  });
+
+  /* ADMIN: impressão ligada por caixa + PIN da 2ª via */
+  app.get("/admin/caixas/impressao", exigirPagina("caixas"), async (req, res) => {
+    const { data, error } = await supabase.from("caixa_impressao_config").select("caixa_numero,imprime,atualizado_por,atualizado_em").order("caixa_numero");
+    if (error) return res.json({ sucesso: true, ativa: false, caixas: [], pin_definido: false });
+    return res.json({ sucesso: true, ativa: true, caixas: data || [], pin_definido: !!(await lerPin()) });
+  });
+  app.post("/admin/caixas/impressao", exigirPagina("caixas_fichas"), async (req, res) => {
+    const adm = usuarioDaReq(req);
+    const numero = Math.floor(Number(req.body?.numero));
+    if (!(numero >= 1 && numero <= 99)) return res.status(400).json({ sucesso: false, erro: "Número do caixa inválido (1 a 99)." });
+    const { error } = await supabase.from("caixa_impressao_config").upsert({ caixa_numero: numero, imprime: req.body?.imprime === true,
+      atualizado_por: adm.nome, atualizado_em: new Date().toISOString() }, { onConflict: "caixa_numero" });
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível gravar (rode o SQL 2026-12-23-caixa-impressao.sql)." });
+    return res.json({ sucesso: true });
+  });
+  app.post("/admin/caixas/impressao/pin", exigirPagina("caixas_fichas"), async (req, res) => {
+    const adm = usuarioDaReq(req);
+    const pin = String(req.body?.pin || "").trim();
+    if (!/^[0-9]{4,8}$/.test(pin)) return res.status(400).json({ sucesso: false, erro: "O PIN precisa ter de 4 a 8 números." });
+    const sal = crypto.randomBytes(16).toString("hex");
+    const { error } = await supabase.from("caixa_config").upsert({ chave: "pin_reimpressao", valor: sal + ":" + hashPin(pin, sal),
+      atualizado_por: adm.nome, atualizado_em: new Date().toISOString() }, { onConflict: "chave" });
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível gravar (rode o SQL 2026-12-23-caixa-impressao.sql)." });
+    return res.json({ sucesso: true });
+  });
+  app.get("/admin/caixas/:id/impressoes", exigirPagina("caixas"), async (req, res) => {
+    const { data, error } = await supabase.from("pedido_impressoes").select("codigo_pedido,via,impresso_por,autorizado_por,motivo,created_at")
+      .eq("sessao_id", Number(req.params.id)).order("id", { ascending: false }).limit(2000);
+    if (error) return res.json({ sucesso: true, impressoes: [] });
+    return res.json({ sucesso: true, impressoes: data || [] });
+  });
+
   /* fichas que o administrador preparou para um número de caixa (o operador confere antes de abrir) */
   async function fichasPreparadas(numero) {
     const { data, error } = await supabase.from("caixa_fichas_preparadas")
@@ -814,8 +903,10 @@ function registrarRotasVendas(app, deps) {
   app.get("/caixa/fichas-preparadas", ...acessoCaixa, async (req, res) => {
     const numero = Math.floor(Number(req.query.numero));
     if (!(numero >= 1 && numero <= 99)) return res.status(400).json({ sucesso: false, erro: "Número do caixa inválido." });
+    const imp = await impressaoDoCaixa(numero);
+    if (imp.imprime) return res.json({ sucesso: true, ativa: false, imprime: true, fichas: [] });
     const p = await fichasPreparadas(numero);
-    return res.json({ sucesso: true, ativa: p.ativa, fichas: p.lista.map(x => ({ codigo: x.produto_codigo, nome: x.produto_nome, quantidade: x.quantidade, por: x.preparado_por, em: x.created_at })) });
+    return res.json({ sucesso: true, ativa: p.ativa, imprime: false, fichas: p.lista.map(x => ({ codigo: x.produto_codigo, nome: x.produto_nome, quantidade: x.quantidade, por: x.preparado_por, em: x.created_at })) });
   });
 
   app.post("/caixa/movimento", ...acessoCaixa, async (req, res) => {
@@ -1080,6 +1171,9 @@ function registrarRotasVendas(app, deps) {
      do saldo é "vendido sem ficha" (SQL 2026-12-05-caixa-sem-ficha.sql) */
   async function registrarSemFicha(pedido, lista, itensPedido, u) {
     if (!pedido.caixa_sessao_id) return [];
+    /* caixa com impressão: a ficha é o papel impresso, não há ficha de papel para conferir */
+    const { data: sess } = await supabase.from("caixa_sessoes").select("imprime").eq("id", pedido.caixa_sessao_id).maybeSingle();
+    if (sess && sess.imprime) return [];
     const { data: fichas, error: ef } = await supabase.from("caixa_fichas")
       .select("produto_codigo,quantidade,tipo").eq("sessao_id", pedido.caixa_sessao_id).in("tipo", ["recebida", "retirada"]);
     if (ef) return [];                                   /* controle de fichas não instalado */
