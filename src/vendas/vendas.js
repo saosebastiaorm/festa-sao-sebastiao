@@ -825,40 +825,135 @@ function registrarRotasVendas(app, deps) {
   function pinBloqueado(uid) { const e = errosPin.get(uid); return e && e.n >= 5 && e.ate > Date.now(); }
   function errouPin(uid) { const e = errosPin.get(uid) || { n: 0, ate: 0 }; if (e.ate < Date.now()) e.n = 0; e.n++; e.ate = Date.now() + 10 * 60 * 1000; errosPin.set(uid, e); }
 
+  /* o que saiu no caixa (entregue), somado por produto (um produto pode ter 2 linhas de lote).
+     A ficha impressa vale só para isso; o pendente continua com o QR da Retirada. */
+  async function itensPorProduto(pedidoId) {
+    const { data } = await supabase.from("pedido_itens").select("produto_codigo,produto_nome,quantidade_entregue").eq("pedido_id", pedidoId);
+    const m = new Map();
+    for (const i of data || []) {
+      const l = m.get(i.produto_codigo) || { codigo: i.produto_codigo, nome: i.produto_nome || i.produto_codigo, quantidade: 0 };
+      l.quantidade += Number(i.quantidade_entregue || 0);
+      m.set(i.produto_codigo, l);
+    }
+    return [...m.values()].filter(l => l.quantidade > 0);
+  }
+  /* fichas em uso (não anuladas): a via mais alta de cada parte */
+  async function fichasEmUso(pedidoId) {
+    const { data, error } = await supabase.from("pedido_impressoes").select("parte,via,itens,created_at,impresso_por,autorizado_por")
+      .eq("pedido_id", pedidoId).eq("anulada", false).order("via", { ascending: true });
+    if (error) return { erro: error };
+    const porParte = new Map();
+    (data || []).forEach(r => porParte.set(r.parte || "", r));
+    return { lista: [...porParte.values()].sort((a, b) => String(a.parte).localeCompare(String(b.parte))) };
+  }
+  const SEM_SQL = "A impressão ainda não está ativa no servidor (falta rodar o SQL 2026-12-23-caixa-impressao.sql).";
+
+  /* conferir o PIN da 2ª via (5 erros = espera 10 min) */
+  async function conferirPin(req, res, u) {
+    if (pinBloqueado(u.id)) { res.status(429).json({ sucesso: false, erro: "Muitas tentativas erradas. Espere 10 minutos." }); return false; }
+    const pin = await lerPin();
+    if (!pin) { res.status(400).json({ sucesso: false, erro: "O administrador ainda não cadastrou o PIN da 2ª via (Caixas → 🖨️ Impressão)." }); return false; }
+    const dado = String(req.body?.pin || "").trim();
+    const ok = /^[0-9]{4,8}$/.test(dado) && crypto.timingSafeEqual(Buffer.from(hashPin(dado, pin.sal), "hex"), Buffer.from(pin.hash, "hex"));
+    if (!ok) { errouPin(u.id); res.status(403).json({ sucesso: false, erro: "PIN errado." }); return false; }
+    errosPin.delete(u.id);
+    return true;
+  }
+
+  /* fichas em uso de uma venda (para 2ª via e troca) */
+  app.get("/caixa/venda/:id/fichas", ...acessoCaixa, async (req, res) => {
+    const pedido = await buscarVendaDoCaixa(req, req.params.id);
+    if (!pedido) return res.status(404).json({ sucesso: false, erro: "Venda não encontrada." });
+    const f = await fichasEmUso(pedido.id);
+    if (f.erro) return res.json({ sucesso: true, ativa: false, fichas: [], itens: await itensPorProduto(pedido.id) });
+    return res.json({ sucesso: true, ativa: true, fichas: f.lista, itens: await itensPorProduto(pedido.id) });
+  });
+
+  /* imprimir: 1ª via livre; outra via da mesma parte só com o PIN do administrador */
   app.post("/caixa/venda/:id/impressao", ...acessoCaixa, async (req, res) => {
     const u = usuarioDaReq(req);
     const pedido = await buscarVendaDoCaixa(req, req.params.id);
     if (!pedido) return res.status(404).json({ sucesso: false, erro: "Venda não encontrada." });
     if (pedido.status_pagamento !== "pago") return res.status(400).json({ sucesso: false, erro: "A venda ainda não está paga." });
-    const { data: feitas, error } = await supabase.from("pedido_impressoes").select("via").eq("pedido_id", pedido.id).order("via", { ascending: false }).limit(1);
-    if (error) {
+    const f = await fichasEmUso(pedido.id);
+    if (f.erro) {
       /* SQL ainda não rodou: deixa sair a 1ª via, sem registro */
-      if (req.body?.reimpressao) return res.status(503).json({ sucesso: false, erro: "A 2ª via ainda não está ativa no servidor (falta rodar o SQL 2026-12-23-caixa-impressao.sql)." });
-      return res.json({ sucesso: true, via: 1, sem_registro: true });
+      if (req.body?.reimpressao) return res.status(503).json({ sucesso: false, erro: SEM_SQL });
+      return res.json({ sucesso: true, via: 1, parte: "", itens: await itensPorProduto(pedido.id), sem_registro: true });
     }
-    const ultima = feitas && feitas[0] ? Number(feitas[0].via) : 0;
-    let autorizado = null;
-    if (ultima >= 1) {
-      if (!req.body?.reimpressao) return res.status(409).json({ sucesso: false, ja_impressa: true, via: ultima, erro: "Esta ficha já foi impressa. Para outra via, peça a autorização do administrador." });
-      if (pinBloqueado(u.id)) return res.status(429).json({ sucesso: false, erro: "Muitas tentativas erradas. Espere 10 minutos." });
-      const pin = await lerPin();
-      if (!pin) return res.status(400).json({ sucesso: false, erro: "O administrador ainda não cadastrou o PIN da 2ª via (Caixas → Impressão)." });
-      const dado = String(req.body?.pin || "").trim();
-      const ok = dado && crypto.timingSafeEqual(Buffer.from(hashPin(dado, pin.sal), "hex"), Buffer.from(pin.hash, "hex"));
-      if (!ok) { errouPin(u.id); return res.status(403).json({ sucesso: false, erro: "PIN errado." }); }
-      errosPin.delete(u.id);
+    const parte = String(req.body?.parte || "").trim().toUpperCase().slice(0, 2);
+    const atual = f.lista.find(x => (x.parte || "") === parte);
+    let via = 1, itens, autorizado = null;
+    if (!f.lista.length) {
+      if (parte) return res.status(400).json({ sucesso: false, erro: "Ficha não encontrada." });
+      itens = await itensPorProduto(pedido.id);
+    } else {
+      if (!atual) return res.status(400).json({ sucesso: false, erro: "Essa ficha não existe ou foi anulada." });
+      if (!req.body?.reimpressao) return res.status(409).json({ sucesso: false, ja_impressa: true, via: atual.via, erro: "Esta ficha já foi impressa. Para outra via, peça a autorização do administrador." });
+      if (!(await conferirPin(req, res, u))) return;
+      via = Number(atual.via) + 1;
+      itens = atual.itens;
       autorizado = "PIN do administrador";
     }
-    const via = ultima + 1;
     const motivo = String(req.body?.motivo || "").trim().slice(0, 200) || null;
-    const { error: ei } = await supabase.from("pedido_impressoes").insert([{ pedido_id: pedido.id, codigo_pedido: pedido.codigo_pedido, via,
+    const { error: ei } = await supabase.from("pedido_impressoes").insert([{ pedido_id: pedido.id, codigo_pedido: pedido.codigo_pedido, parte, via, itens,
       sessao_id: pedido.caixa_sessao_id || null, impresso_por: u.nome, autorizado_por: autorizado, motivo }]);
     if (ei) {
       if (ei.code === "23505") return res.status(409).json({ sucesso: false, ja_impressa: true, erro: "Esta via acabou de ser impressa. Tente de novo." });
       console.error("[CAIXA] impressão:", ei.message);
       return res.status(500).json({ sucesso: false, erro: "Não foi possível registrar a impressão." });
     }
-    return res.json({ sucesso: true, via, autorizado_por: autorizado });
+    return res.json({ sucesso: true, via, parte, itens, autorizado_por: autorizado });
+  });
+
+  /* TROCA DE FICHA: o cliente devolve a(s) ficha(s) no caixa; elas são anuladas e
+     saem fichas novas separadas (0127-A, 0127-B...) com as quantidades que ele quer.
+     A soma das partes tem que ser igual ao que foi comprado. Só com internet. */
+  app.post("/caixa/venda/:id/dividir", ...acessoCaixa, async (req, res) => {
+    const u = usuarioDaReq(req);
+    const pedido = await buscarVendaDoCaixa(req, req.params.id);
+    if (!pedido) return res.status(404).json({ sucesso: false, erro: "Venda não encontrada." });
+    if (pedido.status_pagamento !== "pago") return res.status(400).json({ sucesso: false, erro: "A venda ainda não está paga." });
+    if (req.body?.recebi_fichas !== true) return res.status(400).json({ sucesso: false, erro: "Recolha a ficha antiga do cliente antes de trocar." });
+    const f = await fichasEmUso(pedido.id);
+    if (f.erro) return res.status(503).json({ sucesso: false, erro: SEM_SQL });
+    const comprados = await itensPorProduto(pedido.id);
+    const nomePor = new Map(comprados.map(i => [i.codigo, i.nome]));
+    const brutas = Array.isArray(req.body?.partes) ? req.body.partes : [];
+    const partes = brutas.map(p => (Array.isArray(p) ? p : []).map(e => ({ codigo: String(e?.codigo || "").trim().toUpperCase(), quantidade: Math.floor(Number(e?.quantidade || 0)) }))
+      .filter(e => e.quantidade > 0)).filter(p => p.length);
+    if (!partes.length || partes.length > 10) return res.status(400).json({ sucesso: false, erro: "Separe em 1 a 10 fichas." });
+    const soma = {};
+    for (const p of partes) for (const e of p) {
+      if (!nomePor.has(e.codigo)) return res.status(400).json({ sucesso: false, erro: "Produto que não está nesta venda: " + e.codigo });
+      soma[e.codigo] = (soma[e.codigo] || 0) + e.quantidade;
+    }
+    for (const c of comprados) if ((soma[c.codigo] || 0) !== c.quantidade) {
+      return res.status(400).json({ sucesso: false, erro: `${c.nome}: as fichas somam ${soma[c.codigo] || 0}, mas a ficha tinha ${c.quantidade}.` });
+    }
+    /* letras novas, sem repetir as já usadas nesta venda (a ficha velha nunca vale de novo) */
+    const { data: usadas } = await supabase.from("pedido_impressoes").select("parte").eq("pedido_id", pedido.id);
+    const usadasSet = new Set((usadas || []).map(r => r.parte).filter(Boolean));
+    const letras = [];
+    for (let k = 0; letras.length < partes.length && k < 26 * 27; k++) {
+      const l = k < 26 ? String.fromCharCode(65 + k) : String.fromCharCode(65 + Math.floor(k / 26) - 1) + String.fromCharCode(65 + (k % 26));
+      if (!usadasSet.has(l)) letras.push(l);
+    }
+    const agora = new Date().toISOString();
+    const anteriores = f.lista.map(x => x.parte ? `${x.parte}` : "única");
+    const { error: ea } = await supabase.from("pedido_impressoes").update({ anulada: true, anulada_por: u.nome, anulada_em: agora })
+      .eq("pedido_id", pedido.id).eq("anulada", false);
+    if (ea) return res.status(500).json({ sucesso: false, erro: "Não foi possível anular a ficha antiga." });
+    const motivo = String(req.body?.motivo || "").trim().slice(0, 200) || "Troca de ficha";
+    const linhas = partes.map((p, k) => ({ pedido_id: pedido.id, codigo_pedido: pedido.codigo_pedido, parte: letras[k], via: 1,
+      itens: p.map(e => ({ codigo: e.codigo, nome: nomePor.get(e.codigo), quantidade: e.quantidade })),
+      sessao_id: pedido.caixa_sessao_id || null, impresso_por: u.nome, motivo }));
+    const { error: ei } = await supabase.from("pedido_impressoes").insert(linhas);
+    if (ei) {
+      console.error("[CAIXA] troca de ficha:", ei.message);
+      return res.status(500).json({ sucesso: false, erro: "As fichas antigas foram anuladas, mas as novas não foram gravadas. Tente de novo." });
+    }
+    return res.json({ sucesso: true, anuladas: anteriores, fichas: linhas.map(l => ({ parte: l.parte, via: 1, itens: l.itens })), total_partes: linhas.length });
   });
 
   /* ADMIN: impressão ligada por caixa + PIN da 2ª via */
@@ -887,7 +982,7 @@ function registrarRotasVendas(app, deps) {
     return res.json({ sucesso: true });
   });
   app.get("/admin/caixas/:id/impressoes", exigirPagina("caixas"), async (req, res) => {
-    const { data, error } = await supabase.from("pedido_impressoes").select("codigo_pedido,via,impresso_por,autorizado_por,motivo,created_at")
+    const { data, error } = await supabase.from("pedido_impressoes").select("codigo_pedido,parte,via,itens,impresso_por,autorizado_por,motivo,anulada,anulada_por,created_at")
       .eq("sessao_id", Number(req.params.id)).order("id", { ascending: false }).limit(2000);
     if (error) return res.json({ sucesso: true, impressoes: [] });
     return res.json({ sucesso: true, impressoes: data || [] });
