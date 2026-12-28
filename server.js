@@ -3375,14 +3375,15 @@ app.get("/cartelas/bonus/:codigo", limitadorPolling, async (req, res) => {
   if (link.cancelado) return res.json({ sucesso: true, situacao: "cancelado" });
   const primeiroNome = String(link.responsavel_nome || "").trim().split(/\s+/)[0] || "";
   const tipo = link.tipo === "fisica" ? "fisica" : "digital";
-  if (!link.usado_em) return res.json({ sucesso: true, situacao: "livre", vendedor: primeiroNome, tipo, numero: link.cartela_numero || null });
+  const cortesia = !link.responsavel_id;
+  if (!link.usado_em) return res.json({ sucesso: true, situacao: "livre", vendedor: primeiroNome, tipo, numero: link.cartela_numero || null, cortesia });
   let cartela = null;
   if (link.cartela_id) {
     const { data } = await supabase.from("cartelas").select("*").eq("id", link.cartela_id).maybeSingle();
     cartela = data;
     gerarImagemBonusSeFalta(cartela);
   }
-  return res.json({ sucesso: true, situacao: cartela ? "usado" : "processando", vendedor: primeiroNome, tipo, cartela: cartelaBonusPublica(cartela) });
+  return res.json({ sucesso: true, situacao: cartela ? "usado" : "processando", vendedor: primeiroNome, tipo, cortesia, cartela: cartelaBonusPublica(cartela) });
 });
 
 app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
@@ -3419,6 +3420,7 @@ app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
     /* física: a cartela já foi escolhida pela equipe; fica paga com R$ 0 (sem Pix, sem imagem) */
     if (link && link.tipo === "fisica") {
       let numeroCartela = link.cartela_numero;
+      if (!numeroCartela && !link.responsavel_id) { await devolverLink(); return res.status(400).json({ sucesso: false, erro: "Link incompleto. Fale com a equipe do bingo." }); }
       if (!numeroCartela) {
         /* o vendedor digitou o número: tem de ser uma cartela física de um bloco entregue para ele */
         const n = parseInt(String(b.numero_cartela || "").split("-")[0].replace(/\D/g, ""), 10);

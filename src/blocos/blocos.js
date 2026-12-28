@@ -996,6 +996,49 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     }
     return res.status(500).json({ sucesso: false, erro: "Tente de novo." });
   });
+  /* 🎁 CORTESIA: cartela de presente para qualquer pessoa (sem vendedor). Digital = cartela nova; física = número escolhido aqui. */
+  app.get("/admin/blocos/bonus/cortesias", ...base, pode("blocos_acertar"), async (req, res) => {
+    const { data, error } = await supabase.from("cartela_bonus_links").select("*").is("responsavel_id", null).order("id", { ascending: false }).limit(300);
+    if (error) return res.json({ sucesso: true, cortesias: null });
+    const cids = (data || []).map(x => x.cartela_id).filter(Boolean);
+    const { data: cs } = cids.length ? await supabase.from("cartelas").select("id, numero_chance1, nome_comprador").in("id", cids) : { data: [] };
+    const cPor = new Map((cs || []).map(c => [c.id, c]));
+    return res.json({ sucesso: true, cortesias: (data || []).map(x => ({ ...x, cartela: cPor.get(x.cartela_id) || null })) });
+  });
+  app.post("/admin/blocos/bonus/cortesia", ...base, pode("blocos_acertar"), async (req, res) => {
+    const para = String(req.body?.para || "").trim().slice(0, 120);
+    if (para.length < 2) return res.status(400).json({ sucesso: false, erro: "Escreva para quem é a cartela (nome)." });
+    const observacao = String(req.body?.observacao || "").trim().slice(0, 200) || null;
+    const extra = {}; let aviso = null;
+    if (req.body?.tipo === "fisica") {
+      const n = parseInt(String(req.body?.numero || "").split("-")[0].replace(/\D/g, ""), 10);
+      if (!Number.isInteger(n) || n <= 0) return res.status(400).json({ sucesso: false, erro: "Digite o número da cartela física que vai dar (ex.: 24194-68)." });
+      const { data: cs } = await supabase.from("cartelas").select("id, numero_chance1, status").eq("tipo", "fisica").like("numero_chance1", String(n).padStart(5, "0") + "-%").limit(5);
+      const c = (cs || []).find(x => x.status === "disponivel") || (cs || [])[0];
+      if (!c) return res.status(404).json({ sucesso: false, erro: `A cartela ${n} não foi encontrada no site.` });
+      if (c.status !== "disponivel") return res.status(409).json({ sucesso: false, erro: `A cartela ${c.numero_chance1} já foi paga ou está reservada no site.` });
+      const { data: ja } = await supabase.from("cartela_bonus_links").select("id").eq("cartela_numero", c.numero_chance1).eq("cancelado", false).limit(1);
+      if (ja && ja.length) return res.status(409).json({ sucesso: false, erro: `Já existe um link de bônus para a cartela ${c.numero_chance1}.` });
+      /* se a cartela está no bloco de alguém, avisa: no acerto dessa pessoa ela deve ser marcada como "voltou" */
+      const { data: bc } = await supabase.from("blocos_cartelas").select("status, entrega_id").eq("numero", n).maybeSingle();
+      if (bc && bc.entrega_id && bc.status === "com_responsavel") {
+        const { data: ent } = await supabase.from("blocos_entregas").select("responsavel_id, blocos_responsaveis(nome)").eq("id", bc.entrega_id).maybeSingle();
+        aviso = `A cartela ${c.numero_chance1} está no bloco de ${ent?.blocos_responsaveis?.nome || "outra pessoa"}: no acerto dela, marque essa cartela como "voltou" (não cobra).`;
+      }
+      extra.tipo = "fisica"; extra.cartela_numero = c.numero_chance1;
+    }
+    for (let t = 0; t < 5; t++) {
+      const codigo = codigoBonus();
+      const { data, error } = await supabase.from("cartela_bonus_links").insert([{ codigo, responsavel_id: null, responsavel_nome: para,
+        observacao: ["🎁 Cortesia", observacao].filter(Boolean).join(" · "), criado_por: req.lancador?.nome || null, ...extra }]).select("id, codigo").single();
+      if (!error) {
+        try { await historico("bonus_cortesia", `Cartela cortesia${extra.tipo ? " física " + extra.cartela_numero : " digital"} para ${para}`, { link_id: data.id, ...extra }, req.lancador); } catch (e) { /* ignora */ }
+        return res.json({ sucesso: true, id: data.id, codigo: data.codigo, caminho: "/bonus?c=" + data.codigo, aviso });
+      }
+      if (error.code !== "23505") return res.status(500).json({ sucesso: false, erro: "Não foi possível gerar (confira se os SQL da cartela bônus foram rodados)." });
+    }
+    return res.status(500).json({ sucesso: false, erro: "Tente de novo." });
+  });
   app.post("/admin/blocos/bonus/:id/cancelar", ...base, pode("blocos_acertar"), async (req, res) => {
     const id = Number(req.params.id);
     const { data, error } = await supabase.from("cartela_bonus_links")

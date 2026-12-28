@@ -8,6 +8,7 @@ const T = { cartela_bonus_links: [{ id: 1, codigo: 'K7P2QXAB', responsavel_nome:
                                    { id: 2, codigo: 'CANCELAD', responsavel_nome: 'Zé', usado_em: null, cancelado: false },
                                    { id: 3, codigo: 'FISICA01', responsavel_nome: 'João Paulo', usado_em: null, cancelado: false, tipo: 'fisica', cartela_numero: '24194-68' },
                                    { id: 4, codigo: 'FISICA02', responsavel_nome: 'Ana', usado_em: null, cancelado: false, tipo: 'fisica', cartela_numero: '24195-11' },
+                                   { id: 6, codigo: 'CORTES01', responsavel_id: null, responsavel_nome: 'Dona Lurdes', usado_em: null, cancelado: false, tipo: 'fisica', cartela_numero: null },
                                    { id: 5, codigo: 'FISICA03', responsavel_id: 7, responsavel_nome: 'Rui', usado_em: null, cancelado: false, tipo: 'fisica', cartela_numero: null }],
   blocos_cartelas: [{ numero: 24300, entrega_id: 70 }, { numero: 24400, entrega_id: 80 }],
   blocos_entregas: [{ id: 70, responsavel_id: 7 }, { id: 80, responsavel_id: 99 }],
@@ -63,11 +64,15 @@ const dados = { nome: 'Maria', cpf: '529.982.247-25', telefone: '(69) 99999-0000
   r = await chama('POST /cartelas/bonus/:codigo/resgatar', { codigo: 'FISICA02' }, dados);
   t('física: cartela já paga → recusa e devolve o link', r.st === 409 && T.cartela_bonus_links[3].usado_em === null && T.cartelas.find(x => x.id === 61).nome_comprador === undefined);
   r = await chama('POST /cartelas/bonus/:codigo/resgatar', { codigo: 'FISICA03' }, { ...dados, numero_cartela: '24400-09' });
-  t('física digitada: cartela de outro vendedor → recusa e devolve o link', r.st === 400 && T.cartela_bonus_links[4].usado_em === null && T.cartelas.find(x => x.id === 63).status === 'disponivel');
+  t('física digitada: cartela de outro vendedor → recusa e devolve o link', r.st === 400 && T.cartela_bonus_links.find(x => x.id === 5).usado_em === null && T.cartelas.find(x => x.id === 63).status === 'disponivel');
   r = await chama('POST /cartelas/bonus/:codigo/resgatar', { codigo: 'FISICA03' }, { ...dados, numero_cartela: '' });
-  t('física digitada: sem número → pede o número', r.st === 400 && T.cartela_bonus_links[4].usado_em === null);
+  t('física digitada: sem número → pede o número', r.st === 400 && T.cartela_bonus_links.find(x => x.id === 5).usado_em === null);
   r = await chama('POST /cartelas/bonus/:codigo/resgatar', { codigo: 'FISICA03' }, { ...dados, numero_cartela: '24300-05' });
   const g = T.cartelas.find(x => x.id === 62);
-  t('física digitada: cartela do bloco dele fica paga como bônus', r.sucesso && g.status === 'pago' && g.bonus === true && g.valor_pago === 0 && T.cartela_bonus_links[4].cartela_numero === '24300-05');
+  t('física digitada: cartela do bloco dele fica paga como bônus', r.sucesso && g.status === 'pago' && g.bonus === true && g.valor_pago === 0 && T.cartela_bonus_links.find(x => x.id === 5).cartela_numero === '24300-05');
+  r = await chama('GET /cartelas/bonus/:codigo', { codigo: 'CORTES01' });
+  t('cortesia: link avisa que é presente', r.situacao === 'livre' && r.cortesia === true);
+  r = await chama('POST /cartelas/bonus/:codigo/resgatar', { codigo: 'CORTES01' }, { ...dados, numero_cartela: '24300-05' });
+  t('cortesia física sem número escolhido pela equipe: recusa (não deixa escolher qualquer cartela)', r.st === 400 && T.cartela_bonus_links.find(x => x.id === 6).usado_em === null);
   console.log(`\n${ok} ok, ${fal} falhas`); process.exit(fal ? 1 : 0);
 })();
