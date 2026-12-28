@@ -683,7 +683,7 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     let bonus = null;
     try {
       const { data: bl, error: eb } = await supabase.from("cartela_bonus_links")
-        .select("id, codigo, created_at, criado_por, observacao, usado_em, cartela_id, cancelado").eq("responsavel_id", id).order("id");
+        .select("*").eq("responsavel_id", id).order("id");
       if (!eb) {
         const cids = (bl || []).map(x => x.cartela_id).filter(Boolean);
         const { data: cs } = cids.length ? await supabase.from("cartelas").select("id, numero_chance1, nome_comprador").in("id", cids) : { data: [] };
@@ -967,15 +967,32 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
     const { data: resp } = await supabase.from("blocos_responsaveis").select("id, nome").eq("id", id).maybeSingle();
     if (!resp) return res.status(404).json({ sucesso: false, erro: "Responsável não encontrado." });
     const observacao = String(req.body?.observacao || "").trim().slice(0, 200) || null;
+    /* física: a cartela (canhoto) que ficou com o vendedor; tem de estar num bloco desta pessoa e ainda livre no site */
+    const extra = {};
+    if (req.body?.tipo === "fisica" && !/\d/.test(String(req.body?.numero || ""))) extra.tipo = "fisica";   /* o vendedor digita o número no link */
+    else if (req.body?.tipo === "fisica") {
+      const n = parseInt(String(req.body?.numero || "").split("-")[0].replace(/\D/g, ""), 10);
+      if (!Number.isInteger(n) || n <= 0) return res.status(400).json({ sucesso: false, erro: "Digite o número da cartela física (ex.: 24194-68)." });
+      const { data: bc } = await supabase.from("blocos_cartelas").select("numero, entrega_id").eq("numero", n).maybeSingle();
+      const { data: ent } = bc && bc.entrega_id ? await supabase.from("blocos_entregas").select("responsavel_id").eq("id", bc.entrega_id).maybeSingle() : { data: null };
+      if (!ent || Number(ent.responsavel_id) !== id) return res.status(400).json({ sucesso: false, erro: `A cartela ${n} não está em nenhum bloco entregue para ${resp.nome}. Confira o número.` });
+      const { data: cs } = await supabase.from("cartelas").select("id, numero_chance1, status, lote").eq("tipo", "fisica").like("numero_chance1", String(n).padStart(5, "0") + "-%").limit(5);
+      const c = (cs || []).find(x => x.status === "disponivel") || (cs || [])[0];
+      if (!c) return res.status(404).json({ sucesso: false, erro: `A cartela ${n} não foi encontrada no site.` });
+      if (c.status !== "disponivel") return res.status(409).json({ sucesso: false, erro: `A cartela ${c.numero_chance1} já foi paga ou está reservada no site.` });
+      const { data: ja } = await supabase.from("cartela_bonus_links").select("id").eq("cartela_numero", c.numero_chance1).eq("cancelado", false).limit(1);
+      if (ja && ja.length) return res.status(409).json({ sucesso: false, erro: `Já existe um link de bônus para a cartela ${c.numero_chance1}.` });
+      extra.tipo = "fisica"; extra.cartela_numero = c.numero_chance1;
+    }
     for (let t = 0; t < 5; t++) {
       const codigo = codigoBonus();
       const { data, error } = await supabase.from("cartela_bonus_links").insert([{ codigo, responsavel_id: id, responsavel_nome: resp.nome,
-        observacao, criado_por: req.lancador?.nome || null }]).select("id, codigo").single();
+        observacao, criado_por: req.lancador?.nome || null, ...extra }]).select("id, codigo").single();
       if (!error) {
-        try { await historico("bonus_gerar", `Link de cartela bônus para ${resp.nome}`, { link_id: data.id }, req.lancador); } catch (e) { /* ignora */ }
+        try { await historico("bonus_gerar", `Link de cartela bônus${extra.tipo ? " física " + (extra.cartela_numero || "(o vendedor digita)") : " digital"} para ${resp.nome}`, { link_id: data.id, ...extra }, req.lancador); } catch (e) { /* ignora */ }
         return res.json({ sucesso: true, id: data.id, codigo: data.codigo, caminho: "/bonus?c=" + data.codigo });
       }
-      if (error.code !== "23505") return res.status(500).json({ sucesso: false, erro: "Não foi possível gerar (rode o SQL 2026-12-28-cartela-bonus.sql)." });
+      if (error.code !== "23505") return res.status(500).json({ sucesso: false, erro: extra.tipo ? "Não foi possível gerar (rode o SQL 2026-12-28b-cartela-bonus-fisica.sql)." : "Não foi possível gerar (rode o SQL 2026-12-28-cartela-bonus.sql)." });
     }
     return res.status(500).json({ sucesso: false, erro: "Tente de novo." });
   });

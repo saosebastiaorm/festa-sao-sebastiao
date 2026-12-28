@@ -3364,24 +3364,25 @@ function gerarImagemBonusSeFalta(cartela) {
     .finally(() => cartelasDigitaisEmGeracao.delete(txid));
 }
 function cartelaBonusPublica(c) {
-  return c ? { numero_cartela: c.numero_chance1, numero_chance2: c.numero_chance2, nome: c.nome_comprador, pdf_url: c.pdf_url || null } : null;
+  return c ? { numero_cartela: c.numero_chance1, numero_chance2: c.numero_chance2, nome: c.nome_comprador, pdf_url: c.pdf_url || null, tipo: c.tipo } : null;
 }
 
 app.get("/cartelas/bonus/:codigo", limitadorPolling, async (req, res) => {
   const codigo = String(req.params.codigo || "").trim().toUpperCase();
   if (!codigoBonusValido(codigo)) return res.status(404).json({ sucesso: false, erro: "Link inválido." });
-  const { data: link, error } = await supabase.from("cartela_bonus_links").select("id, responsavel_nome, usado_em, cartela_id, cancelado").eq("codigo", codigo).maybeSingle();
+  const { data: link, error } = await supabase.from("cartela_bonus_links").select("*").eq("codigo", codigo).maybeSingle();
   if (error || !link) return res.status(404).json({ sucesso: false, erro: "Link inválido ou não encontrado." });
   if (link.cancelado) return res.json({ sucesso: true, situacao: "cancelado" });
   const primeiroNome = String(link.responsavel_nome || "").trim().split(/\s+/)[0] || "";
-  if (!link.usado_em) return res.json({ sucesso: true, situacao: "livre", vendedor: primeiroNome });
+  const tipo = link.tipo === "fisica" ? "fisica" : "digital";
+  if (!link.usado_em) return res.json({ sucesso: true, situacao: "livre", vendedor: primeiroNome, tipo, numero: link.cartela_numero || null });
   let cartela = null;
   if (link.cartela_id) {
     const { data } = await supabase.from("cartelas").select("*").eq("id", link.cartela_id).maybeSingle();
     cartela = data;
     gerarImagemBonusSeFalta(cartela);
   }
-  return res.json({ sucesso: true, situacao: cartela ? "usado" : "processando", vendedor: primeiroNome, cartela: cartelaBonusPublica(cartela) });
+  return res.json({ sucesso: true, situacao: cartela ? "usado" : "processando", vendedor: primeiroNome, tipo, cartela: cartelaBonusPublica(cartela) });
 });
 
 app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
@@ -3412,6 +3413,35 @@ app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
   const devolverLink = () => supabase.from("cartela_bonus_links").update({ usado_em: null }).eq("id", linkId);
 
   try {
+    const { data: link } = await supabase.from("cartela_bonus_links").select("*").eq("id", linkId).maybeSingle();
+    const dadosComprador = { nome_comprador: nome, cpf_comprador: cpfLimpo, whatsapp_comprador: telefoneLimpo, vai_na_festa: b.vai_na_festa, ...endereco };
+    const txid = "BONUS-" + codigo;
+    /* física: a cartela já foi escolhida pela equipe; fica paga com R$ 0 (sem Pix, sem imagem) */
+    if (link && link.tipo === "fisica") {
+      let numeroCartela = link.cartela_numero;
+      if (!numeroCartela) {
+        /* o vendedor digitou o número: tem de ser uma cartela física de um bloco entregue para ele */
+        const n = parseInt(String(b.numero_cartela || "").split("-")[0].replace(/\D/g, ""), 10);
+        if (!Number.isInteger(n) || n <= 0) { await devolverLink(); return res.status(400).json({ sucesso: false, erro: "Digite o número da sua cartela (está impresso no canhoto)." }); }
+        const { data: bc } = await supabase.from("blocos_cartelas").select("entrega_id").eq("numero", n).maybeSingle();
+        const { data: ent } = bc && bc.entrega_id ? await supabase.from("blocos_entregas").select("responsavel_id").eq("id", bc.entrega_id).maybeSingle() : { data: null };
+        if (!ent || Number(ent.responsavel_id) !== Number(link.responsavel_id)) { await devolverLink(); return res.status(400).json({ sucesso: false, erro: "Essa cartela não está nos blocos entregues para você. Confira o número no canhoto." }); }
+        const { data: cs } = await supabase.from("cartelas").select("numero_chance1, status").eq("tipo", "fisica").like("numero_chance1", String(n).padStart(5, "0") + "-%").limit(5);
+        const c = (cs || []).find(x => x.status === "disponivel");
+        if (!c) { await devolverLink(); return res.status(409).json({ sucesso: false, erro: (cs || []).length ? "Essa cartela já foi paga ou registrada. Confira o número." : "Cartela não encontrada. Confira o número no canhoto." }); }
+        numeroCartela = c.numero_chance1;
+      }
+      const { data: cfs, error: eF } = await supabase.from("cartelas").update({
+        ...dadosComprador, valor_pago: 0, pix_id: txid, comprovante_id: txid, status: "pago", data_pagamento: agora, bonus: true
+      }).eq("tipo", "fisica").eq("numero_chance1", numeroCartela).eq("status", "disponivel").select("*");
+      if (eF || !cfs || !cfs.length) {
+        await devolverLink();
+        return res.status(409).json({ sucesso: false, erro: `A cartela ${numeroCartela || ""} já foi paga ou não está disponível. Fale com a equipe do bingo.` });
+      }
+      await supabase.from("cartela_bonus_links").update({ cartela_id: cfs[0].id, cartela_numero: cfs[0].numero_chance1 }).eq("id", linkId);
+      console.log(`[BONUS] link=${linkId} cartela fisica=${cfs[0].numero_chance1}`);
+      return res.json({ sucesso: true, cartela: cartelaBonusPublica(cfs[0]) });
+    }
     /* 2) separa uma cartela digital (mesma reserva da compra, com trava no banco) */
     const loteDigital = await buscarLoteAtivo(supabase, "digital");
     if (!loteDigital) { await devolverLink(); return res.status(503).json({ sucesso: false, erro: "Cartelas digitais indisponíveis no momento. Tente mais tarde." }); }
@@ -3423,9 +3453,8 @@ app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
       return res.status(500).json({ sucesso: false, erro: "Erro ao separar a cartela. Tente de novo." });
     }
     /* 3) já sai paga, com R$ 0,00 */
-    const txid = "BONUS-" + codigo;
     const { data: cartela, error: eUpd } = await supabase.from("cartelas").update({
-      nome_comprador: nome, cpf_comprador: cpfLimpo, whatsapp_comprador: telefoneLimpo, vai_na_festa: b.vai_na_festa, ...endereco,
+      ...dadosComprador,
       valor_pago: 0, pix_id: txid, comprovante_id: txid, status: "pago", data_pagamento: agora, bonus: true
     }).eq("id", reservada.id).select("*").single();
     if (eUpd || !cartela) {
