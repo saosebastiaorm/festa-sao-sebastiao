@@ -30,3 +30,8 @@ contexto completo do projeto (festa 24/01/2027, Rolim de Moura/RO), cartelas, Pi
 - SQL `database/2026-12-23-caixa-impressao.sql`: `caixa_impressao_config` (impressão por número de caixa), `caixa_sessoes.imprime`, `pedido_impressoes` (cada papel: parte, via, itens, anulada), `caixa_config` (PIN da 2ª via em hash scrypt).
 - Rotas em `src/vendas/vendas.js`: `/caixa/venda/:id/impressao` (1ª via livre; outra via só com PIN, 5 erros = 10 min), `/caixa/venda/:id/fichas`, `/caixa/venda/:id/dividir` (troca: anula as fichas em uso e cria A, B... com letras nunca repetidas; soma = o que saiu no caixa), admin `/admin/caixas/impressao`, `/impressao/pin`, `/admin/caixas/:id/impressoes`.
 - Caixa que imprime: abre sem fichas de papel e não conta "sem ficha". Sem o SQL tudo funciona como antes. Teste: `node tests-offline/test-caixa-impressao.js`.
+
+## Cartela bônus do vendedor (12/2026)
+- SQL `database/2026-12-28-cartela-bonus.sql`: `cartela_bonus_links` (código único, uma vez só) e `cartelas.bonus`.
+- Admin (em `src/blocos/blocos.js`, permissão `blocos_acertar`): `POST /admin/blocos/responsaveis/:id/bonus` gera o link; `POST /admin/blocos/bonus/:id/cancelar`; a ficha (`GET /admin/blocos/responsaveis/:id`) devolve `bonus`.
+- Público (em `server.js`): `GET /cartelas/bonus/:codigo` e `POST /cartelas/bonus/:codigo/resgatar` — pega o link (update com `usado_em is null`), reserva a digital pela mesma RPC, grava paga com `valor_pago 0`, `bonus true`, `pix_id = BONUS-<código>` e gera a imagem pelo mesmo `gerarEGuardarCartelaDigital`. Erro no meio devolve o link e a cartela. Teste: `node tests-offline/test-cartela-bonus.js`.

@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 /* =====================================================================
    FPSS 2027 — DISTRIBUIÇÃO DE BLOCOS DE CARTELAS FÍSICAS
    ARQUIVO: src/blocos/blocos.js   (2026-10-05)
@@ -678,8 +679,22 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
       devidoPorEntrega[i.entrega_id] = arred((devidoPorEntrega[i.entrega_id] || 0) + Number(i.valor_devido || 0));
     }));
 
+    /* cartelas bônus (SQL 2026-12-28-cartela-bonus.sql); sem o SQL segue sem */
+    let bonus = null;
+    try {
+      const { data: bl, error: eb } = await supabase.from("cartela_bonus_links")
+        .select("id, codigo, created_at, criado_por, observacao, usado_em, cartela_id, cancelado").eq("responsavel_id", id).order("id");
+      if (!eb) {
+        const cids = (bl || []).map(x => x.cartela_id).filter(Boolean);
+        const { data: cs } = cids.length ? await supabase.from("cartelas").select("id, numero_chance1, nome_comprador").in("id", cids) : { data: [] };
+        const cPor = new Map((cs || []).map(c => [c.id, c]));
+        bonus = (bl || []).map(x => ({ ...x, cartela: x.cartela_id ? cPor.get(x.cartela_id) || null : null }));
+      }
+    } catch (e) { /* ignora */ }
+
     res.json({
       sucesso: true,
+      bonus,
       responsavel: { ...resumo, observacao: dadosResp?.observacao || null, funcao: dadosResp?.funcao || null },
       entregas: (entregas || []).map(e => ({
         id: e.id, bloco_id: e.bloco_id, recibo_id: e.recibo_id,
@@ -944,6 +959,36 @@ function registrarRotasBlocos(app, { supabase, limitadorOperador, paginasDoUsuar
 
   /* o que a PARÓQUIA já recebeu desta pessoa e a equipe ainda não acertou
      (botão "📥 Usar o que a paróquia lançou" no Acertar). Só leitura. */
+  /* ---------- CARTELA BÔNUS DO VENDEDOR (link grátis, uma vez só) ---------- */
+  const LETRAS_BONUS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   /* sem 0/O, 1/I */
+  const codigoBonus = () => Array.from(crypto.randomBytes(8)).map(b => LETRAS_BONUS[b % LETRAS_BONUS.length]).join("");
+  app.post("/admin/blocos/responsaveis/:id/bonus", ...base, pode("blocos_acertar"), async (req, res) => {
+    const id = Number(req.params.id);
+    const { data: resp } = await supabase.from("blocos_responsaveis").select("id, nome").eq("id", id).maybeSingle();
+    if (!resp) return res.status(404).json({ sucesso: false, erro: "Responsável não encontrado." });
+    const observacao = String(req.body?.observacao || "").trim().slice(0, 200) || null;
+    for (let t = 0; t < 5; t++) {
+      const codigo = codigoBonus();
+      const { data, error } = await supabase.from("cartela_bonus_links").insert([{ codigo, responsavel_id: id, responsavel_nome: resp.nome,
+        observacao, criado_por: req.lancador?.nome || null }]).select("id, codigo").single();
+      if (!error) {
+        try { await historico("bonus_gerar", `Link de cartela bônus para ${resp.nome}`, { link_id: data.id }, req.lancador); } catch (e) { /* ignora */ }
+        return res.json({ sucesso: true, id: data.id, codigo: data.codigo, caminho: "/bonus?c=" + data.codigo });
+      }
+      if (error.code !== "23505") return res.status(500).json({ sucesso: false, erro: "Não foi possível gerar (rode o SQL 2026-12-28-cartela-bonus.sql)." });
+    }
+    return res.status(500).json({ sucesso: false, erro: "Tente de novo." });
+  });
+  app.post("/admin/blocos/bonus/:id/cancelar", ...base, pode("blocos_acertar"), async (req, res) => {
+    const id = Number(req.params.id);
+    const { data, error } = await supabase.from("cartela_bonus_links")
+      .update({ cancelado: true, cancelado_por: req.lancador?.nome || null, cancelado_em: new Date().toISOString() })
+      .eq("id", id).is("usado_em", null).eq("cancelado", false).select("id");
+    if (error) return res.status(500).json({ sucesso: false, erro: "Não foi possível cancelar." });
+    if (!data || !data.length) return res.status(409).json({ sucesso: false, erro: "Este link já foi usado ou já estava cancelado." });
+    return res.json({ sucesso: true });
+  });
+
   app.get("/admin/blocos/responsaveis/:id/paroquia", ...base, pode("blocos_acertar"), async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) return res.status(400).json({ sucesso: false, erro: "Pessoa inválida." });

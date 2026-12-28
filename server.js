@@ -3348,6 +3348,103 @@ async function gerarEGuardarCartelaDigital(cartelaAtual, txid) {
   );
 }
 
+/* =====================================================
+   CARTELA BÔNUS DO VENDEDOR (SQL 2026-12-28-cartela-bonus.sql)
+   O administrador gera um link em Blocos (uma vez só). O vendedor abre,
+   preenche os dados e recebe uma cartela DIGITAL já paga, com R$ 0,00.
+   pix_id = "BONUS-<código>" para usar o mesmo gerador da imagem.
+===================================================== */
+const codigoBonusValido = c => /^[A-Z0-9]{6,12}$/.test(String(c || ""));
+function gerarImagemBonusSeFalta(cartela) {
+  const txid = cartela && cartela.pix_id;
+  if (!txid || cartela.tipo !== "digital" || cartela.pdf_url || cartelasDigitaisEmGeracao.has(txid)) return;
+  cartelasDigitaisEmGeracao.add(txid);
+  gerarEGuardarCartelaDigital(cartela, txid)
+    .catch(e => console.error("[BONUS] erro ao gerar a cartela:", e))
+    .finally(() => cartelasDigitaisEmGeracao.delete(txid));
+}
+function cartelaBonusPublica(c) {
+  return c ? { numero_cartela: c.numero_chance1, numero_chance2: c.numero_chance2, nome: c.nome_comprador, pdf_url: c.pdf_url || null } : null;
+}
+
+app.get("/cartelas/bonus/:codigo", limitadorPolling, async (req, res) => {
+  const codigo = String(req.params.codigo || "").trim().toUpperCase();
+  if (!codigoBonusValido(codigo)) return res.status(404).json({ sucesso: false, erro: "Link inválido." });
+  const { data: link, error } = await supabase.from("cartela_bonus_links").select("id, responsavel_nome, usado_em, cartela_id, cancelado").eq("codigo", codigo).maybeSingle();
+  if (error || !link) return res.status(404).json({ sucesso: false, erro: "Link inválido ou não encontrado." });
+  if (link.cancelado) return res.json({ sucesso: true, situacao: "cancelado" });
+  const primeiroNome = String(link.responsavel_nome || "").trim().split(/\s+/)[0] || "";
+  if (!link.usado_em) return res.json({ sucesso: true, situacao: "livre", vendedor: primeiroNome });
+  let cartela = null;
+  if (link.cartela_id) {
+    const { data } = await supabase.from("cartelas").select("*").eq("id", link.cartela_id).maybeSingle();
+    cartela = data;
+    gerarImagemBonusSeFalta(cartela);
+  }
+  return res.json({ sucesso: true, situacao: cartela ? "usado" : "processando", vendedor: primeiroNome, cartela: cartelaBonusPublica(cartela) });
+});
+
+app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
+  const codigo = String(req.params.codigo || "").trim().toUpperCase();
+  if (!codigoBonusValido(codigo)) return res.status(404).json({ sucesso: false, erro: "Link inválido." });
+  const b = req.body || {};
+  const nome = sanitizarTexto(b.nome, 150);
+  const cpfLimpo = limparCPF(b.cpf);
+  const telefoneLimpo = limparTelefone(b.telefone);
+  if (!nome) return res.status(400).json({ sucesso: false, erro: "Nome é obrigatório." });
+  if (!validarCPF(cpfLimpo)) return res.status(400).json({ sucesso: false, erro: "CPF inválido." });
+  if (telefoneLimpo.length < 10) return res.status(400).json({ sucesso: false, erro: "Informe o WhatsApp com DDD." });
+  if (!["sim", "talvez", "nao"].includes(b.vai_na_festa)) return res.status(400).json({ sucesso: false, erro: "Informe se vai participar da festa." });
+  const txt = v => String(sanitizarTexto(v, 120) || "").trim() || null;
+  const endereco = { cep: String(b.cep || "").replace(/\D/g, "").slice(0, 8) || null, cidade: txt(b.cidade), bairro: txt(b.bairro), rua: txt(b.rua), numero_endereco: txt(b.numero_endereco) };
+
+  /* 1) pega o link (uma vez só: quem chegar primeiro) */
+  const agora = new Date().toISOString();
+  const { data: pegos, error: ePega } = await supabase.from("cartela_bonus_links").update({ usado_em: agora })
+    .eq("codigo", codigo).is("usado_em", null).eq("cancelado", false).select("id");
+  if (ePega) return res.status(503).json({ sucesso: false, erro: "Cartela bônus ainda não está ativa." });
+  if (!pegos || !pegos.length) {
+    const { data: l } = await supabase.from("cartela_bonus_links").select("usado_em, cancelado").eq("codigo", codigo).maybeSingle();
+    if (!l) return res.status(404).json({ sucesso: false, erro: "Link inválido ou não encontrado." });
+    return res.status(409).json({ sucesso: false, erro: l.cancelado ? "Este link foi cancelado." : "Este link já foi usado. Cada link vale uma cartela só." });
+  }
+  const linkId = pegos[0].id;
+  const devolverLink = () => supabase.from("cartela_bonus_links").update({ usado_em: null }).eq("id", linkId);
+
+  try {
+    /* 2) separa uma cartela digital (mesma reserva da compra, com trava no banco) */
+    const loteDigital = await buscarLoteAtivo(supabase, "digital");
+    if (!loteDigital) { await devolverLink(); return res.status(503).json({ sucesso: false, erro: "Cartelas digitais indisponíveis no momento. Tente mais tarde." }); }
+    const { data: reservada, error: eRes } = await supabase.rpc("reservar_cartela_digital", { p_lote: loteDigital.chave });
+    if (eRes || !reservada) {
+      await devolverLink();
+      if (String(eRes && eRes.message || "").includes("NENHUMA_CARTELA_DIGITAL_DISPONIVEL")) return res.status(409).json({ sucesso: false, erro: "Não há cartelas digitais disponíveis no momento." });
+      console.error("[BONUS] erro ao reservar:", eRes);
+      return res.status(500).json({ sucesso: false, erro: "Erro ao separar a cartela. Tente de novo." });
+    }
+    /* 3) já sai paga, com R$ 0,00 */
+    const txid = "BONUS-" + codigo;
+    const { data: cartela, error: eUpd } = await supabase.from("cartelas").update({
+      nome_comprador: nome, cpf_comprador: cpfLimpo, whatsapp_comprador: telefoneLimpo, vai_na_festa: b.vai_na_festa, ...endereco,
+      valor_pago: 0, pix_id: txid, comprovante_id: txid, status: "pago", data_pagamento: agora, bonus: true
+    }).eq("id", reservada.id).select("*").single();
+    if (eUpd || !cartela) {
+      console.error("[BONUS] erro ao gravar a cartela:", eUpd);
+      await supabase.from("cartelas").update({ status: "disponivel", reservado_em: null, pix_id: null }).eq("id", reservada.id).eq("status", "pendente");
+      await devolverLink();
+      return res.status(500).json({ sucesso: false, erro: "Erro ao gravar a cartela. Tente de novo." });
+    }
+    await supabase.from("cartela_bonus_links").update({ cartela_id: cartela.id }).eq("id", linkId);
+    gerarImagemBonusSeFalta(cartela);
+    console.log(`[BONUS] link=${linkId} cartela=${cartela.numero_chance1}`);
+    return res.json({ sucesso: true, cartela: cartelaBonusPublica(cartela) });
+  } catch (e) {
+    console.error("[BONUS] erro:", e);
+    await devolverLink();
+    return res.status(500).json({ sucesso: false, erro: "Erro ao gerar a cartela. Tente de novo." });
+  }
+});
+
 app.get("/cartelas/verificar-pagamento/:txid", limitadorPolling, async (req, res) => {
   try {
 
