@@ -169,6 +169,7 @@ function chavePorLoginOuIp(req) {
 }
 
 const limitadorLoginCliente = criarLimitador({ janelaMs: 15 * 60 * 1000, max: 8 });
+const limitadorConferir = criarLimitador({ janelaMs: 15 * 60 * 1000, max: 25 });
 const limitadorPix = criarLimitador({ janelaMs: 5 * 60 * 1000, max: 20 });
 const limitadorAdmin = criarLimitador({ janelaMs: 60 * 1000, max: 120, keyGenerator: chavePorLoginOuIp });
 /* Caixa/retirada: cada operador tem o próprio limite (bem folgado). */
@@ -3347,6 +3348,73 @@ async function gerarEGuardarCartelaDigital(cartelaAtual, txid) {
     `[INFO] [gerarEGuardarCartelaDigital] txid=${txid} geracao_ms=${tempoGeracaoMs} upload_ms=${tempoUploadMs} total_ms=${Date.now() - inicioGeracao}`
   );
 }
+
+/* =====================================================
+   CONFERIR CARTELA NO CELULAR (página pública /conferir)
+   Devolve só os números (grades) das cartelas DIGITAIS pagas,
+   para a pessoa marcar no celular durante o bingo.
+   - modo CPF + telefone: todas as digitais pagas da pessoa
+   - modo número + 4 últimos do CPF do dono: acrescenta uma cartela
+     (de um parente/amigo)
+   Nada de nome completo, CPF ou WhatsApp na resposta.
+===================================================== */
+function cartelaParaConferir(c) {
+  return {
+    id: c.id,
+    numero_chance1: c.numero_chance1,
+    numero_chance2: c.numero_chance2,
+    grade_chance1: Array.isArray(c.grade_chance1) ? c.grade_chance1 : null,
+    grade_chance2: Array.isArray(c.grade_chance2) ? c.grade_chance2 : null,
+    dono: String(c.nome_comprador || "").trim().split(/\s+/)[0] || ""
+  };
+}
+const fimDigitos = (v, n) => String(v || "").replace(/\D/g, "").slice(-n);
+
+app.post("/cartelas/conferir", limitadorConferir, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const colunas = "id,numero_chance1,numero_chance2,grade_chance1,grade_chance2,nome_comprador,cpf_comprador,whatsapp_comprador,tipo,status";
+
+    if (b.numero) {
+      const numero = String(b.numero).trim();
+      const cpf4 = fimDigitos(b.cpf4, 4);
+      if (!/^\d{5}-?\d{2}$/.test(numero) || cpf4.length !== 4) {
+        return res.status(400).json({ sucesso: false, erro: "Informe o número da cartela e os 4 últimos números do CPF do dono." });
+      }
+      const num = numero.includes("-") ? numero : numero.slice(0, 5) + "-" + numero.slice(5);
+      const { data, error } = await supabase.from("cartelas").select(colunas)
+        .or(`numero_chance1.eq.${num},numero_chance2.eq.${num}`).limit(2);
+      if (error) throw error;
+      const c = (data || []).find(x => x.status === "pago" && fimDigitos(x.cpf_comprador, 4) === cpf4);
+      if (!c) return res.status(404).json({ sucesso: false, erro: "Cartela não encontrada. Confira o número e os 4 últimos do CPF de quem comprou. A cartela precisa estar paga." });
+      if (c.tipo !== "digital" || !Array.isArray(c.grade_chance1)) {
+        return res.status(400).json({ sucesso: false, erro: "Essa é uma cartela física: confira no próprio papel. Aqui só aparecem as cartelas digitais." });
+      }
+      return res.json({ sucesso: true, cartelas: [cartelaParaConferir(c)] });
+    }
+
+    const cpf = limparCPF(b.cpf), tel = limparTelefone(b.telefone);
+    if (!validarCPF(cpf) || tel.length < 8) {
+      return res.status(400).json({ sucesso: false, erro: "Informe o CPF e o telefone (WhatsApp) usados na compra." });
+    }
+    const { data, error } = await supabase.from("cartelas").select(colunas)
+      .eq("cpf_comprador", cpf).eq("status", "pago").order("id", { ascending: true });
+    if (error) throw error;
+    const minhas = (data || []).filter(c => fimDigitos(c.whatsapp_comprador, 8) === fimDigitos(tel, 8));
+    if (!minhas.length) {
+      return res.status(404).json({ sucesso: false, erro: "Não achamos cartela paga com esse CPF e telefone." });
+    }
+    const digitais = minhas.filter(c => c.tipo === "digital" && Array.isArray(c.grade_chance1));
+    return res.json({
+      sucesso: true,
+      cartelas: digitais.map(cartelaParaConferir),
+      fisicas: minhas.length - digitais.length
+    });
+  } catch (err) {
+    console.error("[ERROR] /cartelas/conferir:", err);
+    return res.status(500).json({ sucesso: false, erro: "Não foi possível buscar agora. Tente de novo." });
+  }
+});
 
 /* =====================================================
    CARTELA BÔNUS DO VENDEDOR (SQL 2026-12-28-cartela-bonus.sql)
