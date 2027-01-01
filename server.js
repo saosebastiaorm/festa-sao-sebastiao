@@ -1528,7 +1528,7 @@ app.get("/produtos", async (req, res) => {
 
     const { data, error } = await supabase
       .from("produtos")
-      .select("id,codigo,nome,descricao,preco,ativo,estoque,tipo,imagem,ordem,exige_horario,categoria,so_na_festa,venda_inicio,venda_fim")
+      .select("id,codigo,nome,descricao,preco,ativo,estoque,tipo,imagem,ordem,exige_horario,categoria,so_na_festa,venda_inicio,venda_fim,selo_limitado")
       .eq("ativo", true)
       .order("ordem", { ascending: true });
 
@@ -1680,7 +1680,8 @@ app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) 
       categoria,
       so_na_festa,
       venda_inicio,
-      venda_fim
+      venda_fim,
+      selo_limitado
     } = req.body || {};
 
     if (!codigo || !nome) {
@@ -1708,6 +1709,8 @@ app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) 
     /* categoria (agrupa no cadastro, caixa e site) e "só na festa" (aparece no site, não vende pelo site) — SQL 2027-01-01b */
     if (categoria !== undefined) produtoData.categoria = CATEGORIAS_PRODUTO.includes(String(categoria)) ? String(categoria) : "outros";
     if (so_na_festa !== undefined) produtoData.so_na_festa = so_na_festa === true || so_na_festa === "true";
+    /* selo "QUANTIDADE LIMITADA" no site (SQL 2027-01-02) */
+    if (selo_limitado !== undefined) produtoData.selo_limitado = selo_limitado === true || selo_limitado === "true";
     const dataOk = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : null;
     if (venda_inicio !== undefined) produtoData.venda_inicio = dataOk(venda_inicio);
     if (venda_fim !== undefined) produtoData.venda_fim = dataOk(venda_fim);
