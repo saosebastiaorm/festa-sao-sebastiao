@@ -151,7 +151,7 @@ function criarSync(ctx) {
     permissao: ["caixa"],
     async ler() {
       const { data, error } = await supabase.from("produtos")
-        .select("id,codigo,nome,preco,imagem,estoque,exige_horario,ordem").eq("ativo", true).order("ordem", { ascending: true });
+        .select("id,codigo,nome,preco,imagem,estoque,exige_horario,ordem,categoria").eq("ativo", true).order("ordem", { ascending: true });
       if (error) throw new Error(error.message);
       let lotes = new Map();
       try { lotes = await lotesProduto.carregarLotes(supabase, (data || []).map(p => p.id)); } catch (e) { /* segue sem lotes */ }

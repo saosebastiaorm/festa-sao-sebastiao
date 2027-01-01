@@ -828,6 +828,12 @@ app.post("/criar-pix", limitadorPix, async (req, res) => {
 
     const { itens, total, quantidadeTotal } = montagem;
 
+    /* produto "só na festa": aparece no site, mas só é vendido no caixa, no dia da festa */
+    const soNaFesta = itens.find(i => i.so_na_festa);
+    if (soNaFesta) {
+      return res.status(400).json({ sucesso: false, erro: `${soNaFesta.produto_nome} é vendido só no dia da festa. Tire do carrinho para continuar.`, esgotado: soNaFesta.produto_codigo });
+    }
+
     if (!(total > 0)) {
       return res.status(400).json({ sucesso: false, erro: "Total inválido." });
     }
@@ -1520,7 +1526,7 @@ app.get("/produtos", async (req, res) => {
 
     const { data, error } = await supabase
       .from("produtos")
-      .select("id,codigo,nome,descricao,preco,ativo,estoque,tipo,imagem,ordem,exige_horario")
+      .select("id,codigo,nome,descricao,preco,ativo,estoque,tipo,imagem,ordem,exige_horario,categoria,so_na_festa")
       .eq("ativo", true)
       .order("ordem", { ascending: true });
 
@@ -1650,6 +1656,7 @@ app.put("/admin/produtos/ordem", exigirPagina("produtos_cadastro"), async (req, 
   }
 });
 
+const CATEGORIAS_PRODUTO = ["refeicao", "acompanhamentos", "bebidas", "cervejas", "salgados", "doces", "sorvetes", "outros"];
 app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) => {
   
   try {
@@ -1666,7 +1673,9 @@ app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) 
       imagem,
       ordem,
       exige_horario,
-      estoque_minimo
+      estoque_minimo,
+      categoria,
+      so_na_festa
     } = req.body || {};
 
     if (!codigo || !nome) {
@@ -1691,6 +1700,9 @@ app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) 
     };
 
     if (exige_horario !== undefined) produtoData.exige_horario = exige_horario === true || exige_horario === "true";
+    /* categoria (agrupa no cadastro, caixa e site) e "só na festa" (aparece no site, não vende pelo site) — SQL 2027-01-01b */
+    if (categoria !== undefined) produtoData.categoria = CATEGORIAS_PRODUTO.includes(String(categoria)) ? String(categoria) : "outros";
+    if (so_na_festa !== undefined) produtoData.so_na_festa = so_na_festa === true || so_na_festa === "true";
     if (estoque_minimo !== undefined && estoque_minimo !== "") produtoData.estoque_minimo = Math.max(Number(estoque_minimo) || 0, 0);
 
     /* Estoque NÃO é mais sobrescrito pela edição do produto: depois de

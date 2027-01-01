@@ -67,7 +67,7 @@ async function montarItensDoCarrinho(supabase, itensBrutos, { conferirEstoque = 
 
   const { data: produtos, error } = await supabase
     .from("produtos")
-    .select("id,codigo,nome,preco,ativo,estoque,imagem,descricao,exige_horario")
+    .select("id,codigo,nome,preco,ativo,estoque,imagem,descricao,exige_horario,so_na_festa")
     .in("codigo", codigos);
 
   if (error) return { erro: "Erro ao conferir os produtos.", status: 500 };
@@ -107,6 +107,7 @@ async function montarItensDoCarrinho(supabase, itensBrutos, { conferirEstoque = 
       produto_codigo: produto.codigo,
       produto_nome: produto.nome,
       exige_horario: produto.exige_horario === true,
+      so_na_festa: produto.so_na_festa === true,
       horario_retirada: produto.exige_horario === true ? (horarioPorCodigo.get(produto.codigo) || null) : null,
       imagem: produto.imagem || null,
       descricao: produto.descricao || null
@@ -729,7 +730,7 @@ function registrarRotasVendas(app, deps) {
   app.get("/caixa/produtos", ...acessoCaixa, async (req, res) => {
     const { data, error } = await supabase
       .from("produtos")
-      .select("id,codigo,nome,preco,imagem,estoque,exige_horario,ordem")
+      .select("id,codigo,nome,preco,imagem,estoque,exige_horario,ordem,categoria")
       .eq("ativo", true)
       .order("ordem", { ascending: true });
     if (error) return res.status(500).json({ sucesso: false, erro: "Erro ao carregar produtos." });

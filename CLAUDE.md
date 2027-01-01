@@ -50,3 +50,6 @@ contexto completo do projeto (festa 24/01/2027, Rolim de Moura/RO), cartelas, Pi
 - `GET /caixa/cartela-preco` (preço do lote digital e quantas livres) e `GET /caixa/cartela/:id` devolve as cartelas da venda (número, pdf_url) para mandar no WhatsApp.
 - Dashboard geral: `cartelas.caixa_valor` (cartelas `CX%-%`) — a tela desconta do "Total geral" porque o valor já está no caixa.
 - Reembolso da venda NÃO libera as cartelas (fazer na mão, se precisar). Teste: `node tests-offline/test-caixa-cartela.js`.
+
+## Produtos — categoria e "só na festa" (01/2027)
+- SQL `database/2027-01-01b-produtos-categoria.sql` (já rodado): `produtos.categoria` (chaves `refeicao, acompanhamentos, bebidas, cervejas, salgados, doces, sorvetes, outros` — `CATEGORIAS_PRODUTO` no server.js; nomes e ordem na tela em `js/categorias-produtos.js` do frontend) e `produtos.so_na_festa` (aparece no site, mas `/criar-pix` recusa: só o caixa vende). `GET /produtos`, `/caixa/produtos` e a cópia offline do caixa devolvem `categoria`; `POST /admin/produtos` grava os dois. Teste: `node tests-offline/test-produtos-categoria.js`.
