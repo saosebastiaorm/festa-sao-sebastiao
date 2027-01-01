@@ -3429,7 +3429,10 @@ app.post("/cartelas/conferir", limitadorConferir, async (req, res) => {
     if (error) throw error;
     const minhas = (data || []).filter(c => fimDigitos(c.whatsapp_comprador, 8) === fimDigitos(tel, 8));
     if (!minhas.length) {
-      return res.status(404).json({ sucesso: false, erro: "Não achamos cartela paga com esse CPF e telefone." });
+      const erro = (data || []).length
+        ? "Achamos cartela paga nesse CPF, mas o telefone não é igual ao que foi usado na compra. Confira cada número do telefone. Se não lembrar, use \"Cartela de outra pessoa\" abaixo, com o número da cartela e os 4 últimos do CPF."
+        : "Não achamos cartela paga com esse CPF e telefone.";
+      return res.status(404).json({ sucesso: false, erro });
     }
     const digitais = minhas.filter(c => c.tipo === "digital" && Array.isArray(c.grade_chance1));
     return res.json({

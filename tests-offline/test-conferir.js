@@ -24,7 +24,7 @@ async function chama(body) { let st = 200, out; const res = { status(c) { st = c
   t('não devolve CPF, WhatsApp nem nome completo', !JSON.stringify(r).includes('52998224725') && !JSON.stringify(r).includes('99990000') && r.cartelas[0].dono === 'Maria');
   t('devolve os 24 números de cada chance', r.cartelas[0].grade_chance1.length === 24 && r.cartelas[0].grade_chance2.length === 24);
   r = await chama({ cpf: '529.982.247-25', telefone: '69 98888-1111' });
-  t('telefone errado: não acha', r.st === 404);
+  t('telefone errado: não acha e avisa que o telefone não confere', r.st === 404 && /telefone não é igual/.test(r.erro));
   r = await chama({ cpf: '123', telefone: '69999990000' });
   t('CPF inválido: recusa', r.st === 400);
   r = await chama({ numero: '44006-33', cpf4: '7735' });
