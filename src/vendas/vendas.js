@@ -1465,6 +1465,22 @@ function registrarRotasVendas(app, deps) {
     }
   });
 
+  /* preço da cartela digital (o mesmo do site) e quantas ainda estão livres */
+  app.get("/caixa/cartela-preco", ...acessoCaixa, async (req, res) => {
+    try {
+      if (!cartelasDeps) return res.status(503).json({ sucesso: false, erro: "Venda de cartela indisponível." });
+      const lote = await cartelasDeps.buscarLoteAtivo(supabase, "digital");
+      if (!lote) return res.json({ sucesso: true, disponivel: false, erro: "Cartelas digitais indisponíveis no momento." });
+      const preco = arred(await cartelasDeps.valorDaCompra(lote, null));
+      const { count } = await supabase.from("cartelas").select("id", { count: "exact", head: true })
+        .eq("tipo", "digital").eq("status", "disponivel").eq("lote", lote.chave);
+      return res.json({ sucesso: true, disponivel: true, preco, livres: typeof count === "number" ? count : null });
+    } catch (e) {
+      console.error("[CAIXA-CARTELA] preço:", e);
+      return res.status(500).json({ sucesso: false, erro: "Erro ao buscar o preço da cartela." });
+    }
+  });
+
   /* cartelas de uma venda do caixa (para ver a imagem e mandar no WhatsApp) */
   app.get("/caixa/cartela/:id", ...acessoCaixa, async (req, res) => {
     const pedido = await buscarVendaDoCaixa(req, req.params.id);

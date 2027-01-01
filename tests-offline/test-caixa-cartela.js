@@ -122,9 +122,13 @@ const base = (extra = {}) => ({ op_id: uuid(1), nome: 'Maria Souza', cpf: '529.9
   t('venda no cartão de crédito', r.sucesso && r.total === 20 && T.pedido_pagamentos.some(p => p.forma === 'cartao' && p.pedido_id === T.pedidos[1].id));
   r = await chamar('POST /caixa/cartela', { body: base({ op_id: uuid(5), quantidade: 11 }) });
   t('mais de 10 por venda recusado', r.status === 400);
+  r = await chamar('GET /caixa/cartela-preco');
+  t('preço da cartela para a tela', r.sucesso && r.disponivel && r.preco === 20);
   semLote = true;
   r = await chamar('POST /caixa/cartela', { body: base({ op_id: uuid(6), quantidade: 1 }) });
   t('sem lote digital ativo: avisa', r.status === 503);
+  r = await chamar('GET /caixa/cartela-preco');
+  t('sem lote: tela avisa indisponível', r.sucesso && r.disponivel === false);
 
   console.log(`\n${ok} ok, ${fal} falhas`); process.exit(fal ? 1 : 0);
 })();
