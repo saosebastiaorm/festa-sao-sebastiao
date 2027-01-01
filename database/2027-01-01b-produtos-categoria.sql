@@ -27,3 +27,12 @@ notify pgrst, 'reload schema';
 -- conferência
 select categoria, count(*) as produtos, count(*) filter (where so_na_festa) as so_na_festa
 from public.produtos group by categoria order by categoria;
+
+-- PERÍODO de venda pelo site do produto "só na festa" (datas no horário de Rondônia).
+-- Fora do período: aparece no site, mas sem botão de comprar. Sem datas: nunca vende pelo site.
+alter table public.produtos add column if not exists venda_inicio date;
+alter table public.produtos add column if not exists venda_fim date;
+-- padrão dos produtos "só na festa": só no dia da festa (24/01/2027); dá para mudar no cadastro
+update public.produtos set venda_inicio = '2027-01-24', venda_fim = '2027-01-24'
+where so_na_festa and venda_inicio is null and venda_fim is null;
+notify pgrst, 'reload schema';

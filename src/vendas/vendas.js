@@ -41,6 +41,20 @@ function mensagemErroSql(error, padrao) {
    ITENS: normaliza o carrinho que veio do navegador e confere com o banco.
    NUNCA usa preço vindo do navegador — sempre o preço do banco.
 --------------------------------------------------------------------- */
+/* produto "só na festa": pelo site só vende entre venda_inicio e venda_fim (datas de Rondônia).
+   Sem datas = nunca pelo site. Produto normal: sempre. O caixa não usa esta regra. */
+function hojeRondonia(agora) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Porto_Velho", year: "numeric", month: "2-digit", day: "2-digit" }).format(agora || new Date());
+}
+function vendaSiteLiberada(p, agora) {
+  if (!p || p.so_na_festa !== true) return true;
+  const ini = p.venda_inicio ? String(p.venda_inicio).slice(0, 10) : null;
+  const fim = p.venda_fim ? String(p.venda_fim).slice(0, 10) : null;
+  if (!ini && !fim) return false;
+  const hoje = hojeRondonia(agora);
+  return (!ini || hoje >= ini) && (!fim || hoje <= fim);
+}
+
 async function montarItensDoCarrinho(supabase, itensBrutos, { conferirEstoque = true } = {}) {
 
   if (!Array.isArray(itensBrutos) || !itensBrutos.length) {
@@ -67,7 +81,7 @@ async function montarItensDoCarrinho(supabase, itensBrutos, { conferirEstoque = 
 
   const { data: produtos, error } = await supabase
     .from("produtos")
-    .select("id,codigo,nome,preco,ativo,estoque,imagem,descricao,exige_horario,so_na_festa")
+    .select("id,codigo,nome,preco,ativo,estoque,imagem,descricao,exige_horario,so_na_festa,venda_inicio,venda_fim")
     .in("codigo", codigos);
 
   if (error) return { erro: "Erro ao conferir os produtos.", status: 500 };
@@ -108,6 +122,9 @@ async function montarItensDoCarrinho(supabase, itensBrutos, { conferirEstoque = 
       produto_nome: produto.nome,
       exige_horario: produto.exige_horario === true,
       so_na_festa: produto.so_na_festa === true,
+      venda_site_liberada: vendaSiteLiberada(produto),
+      venda_inicio: produto.venda_inicio || null,
+      venda_fim: produto.venda_fim || null,
       horario_retirada: produto.exige_horario === true ? (horarioPorCodigo.get(produto.codigo) || null) : null,
       imagem: produto.imagem || null,
       descricao: produto.descricao || null
@@ -1867,6 +1884,7 @@ function registrarRotasVendas(app, deps) {
 }
 
 module.exports = {
+  vendaSiteLiberada,
   produtosDaSessao,
   lerFichasInformadas,
   TERMO_VERSAO,

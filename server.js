@@ -829,9 +829,11 @@ app.post("/criar-pix", limitadorPix, async (req, res) => {
     const { itens, total, quantidadeTotal } = montagem;
 
     /* produto "só na festa": aparece no site, mas só é vendido no caixa, no dia da festa */
-    const soNaFesta = itens.find(i => i.so_na_festa);
+    const soNaFesta = itens.find(i => i.so_na_festa && !i.venda_site_liberada);
     if (soNaFesta) {
-      return res.status(400).json({ sucesso: false, erro: `${soNaFesta.produto_nome} é vendido só no dia da festa. Tire do carrinho para continuar.`, esgotado: soNaFesta.produto_codigo });
+      const br = d => d ? String(d).slice(0, 10).split("-").reverse().slice(0, 2).join("/") : "";
+      const quando = soNaFesta.venda_inicio ? (soNaFesta.venda_fim && soNaFesta.venda_fim !== soNaFesta.venda_inicio ? ` de ${br(soNaFesta.venda_inicio)} a ${br(soNaFesta.venda_fim)}` : ` em ${br(soNaFesta.venda_inicio)}`) : " só no dia da festa";
+      return res.status(400).json({ sucesso: false, erro: `${soNaFesta.produto_nome} é vendido${quando}. Tire do carrinho para continuar.`, esgotado: soNaFesta.produto_codigo });
     }
 
     if (!(total > 0)) {
@@ -1526,7 +1528,7 @@ app.get("/produtos", async (req, res) => {
 
     const { data, error } = await supabase
       .from("produtos")
-      .select("id,codigo,nome,descricao,preco,ativo,estoque,tipo,imagem,ordem,exige_horario,categoria,so_na_festa")
+      .select("id,codigo,nome,descricao,preco,ativo,estoque,tipo,imagem,ordem,exige_horario,categoria,so_na_festa,venda_inicio,venda_fim")
       .eq("ativo", true)
       .order("ordem", { ascending: true });
 
@@ -1542,7 +1544,8 @@ app.get("/produtos", async (req, res) => {
       lotesMapa = await lotesProdutoMod.carregarLotes(supabase, (data || []).map(p => p.id));
     } catch (e) { console.error("[LOTES]", e.message); }
 
-    const produtosPublicos = (data || []).map(p => vendas.produtoComLotes(p, lotesMapa.get(p.id)));
+    /* venda_site_liberada: o servidor decide (data de hoje em Rondônia) se o "só na festa" já pode ser comprado */
+    const produtosPublicos = (data || []).map(p => ({ ...vendas.produtoComLotes(p, lotesMapa.get(p.id)), venda_site_liberada: vendas.vendaSiteLiberada(p) }));
 
     return res.json({
       sucesso: true,
@@ -1675,7 +1678,9 @@ app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) 
       exige_horario,
       estoque_minimo,
       categoria,
-      so_na_festa
+      so_na_festa,
+      venda_inicio,
+      venda_fim
     } = req.body || {};
 
     if (!codigo || !nome) {
@@ -1703,6 +1708,12 @@ app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) 
     /* categoria (agrupa no cadastro, caixa e site) e "só na festa" (aparece no site, não vende pelo site) — SQL 2027-01-01b */
     if (categoria !== undefined) produtoData.categoria = CATEGORIAS_PRODUTO.includes(String(categoria)) ? String(categoria) : "outros";
     if (so_na_festa !== undefined) produtoData.so_na_festa = so_na_festa === true || so_na_festa === "true";
+    const dataOk = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : null;
+    if (venda_inicio !== undefined) produtoData.venda_inicio = dataOk(venda_inicio);
+    if (venda_fim !== undefined) produtoData.venda_fim = dataOk(venda_fim);
+    if (produtoData.venda_inicio && produtoData.venda_fim && produtoData.venda_fim < produtoData.venda_inicio) {
+      return res.status(400).json({ sucesso: false, erro: "A data final da venda não pode ser antes da inicial." });
+    }
     if (estoque_minimo !== undefined && estoque_minimo !== "") produtoData.estoque_minimo = Math.max(Number(estoque_minimo) || 0, 0);
 
     /* Estoque NÃO é mais sobrescrito pela edição do produto: depois de
