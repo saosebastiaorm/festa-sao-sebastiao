@@ -534,6 +534,20 @@ function limparTelefone(telefone) {
   return String(telefone || "").replace(/\D/g, "");
 }
 
+/* WhatsApp com DDD: 10 ou 11 números (DDD válido do Brasil; com 11, o
+   3º número é 9). Aceita "+55" na frente (tira). Devolve só os números,
+   ou null se estiver sem DDD / errado. */
+const DDDS_BR = new Set([11,12,13,14,15,16,17,18,19,21,22,24,27,28,31,32,33,34,35,37,38,41,42,43,44,45,46,47,48,49,51,53,54,55,61,62,63,64,65,66,67,68,69,71,73,74,75,77,79,81,82,83,84,85,86,87,88,89,91,92,93,94,95,96,97,98,99]);
+function telefoneComDDD(telefone) {
+  let t = limparTelefone(telefone);
+  if ((t.length === 12 || t.length === 13) && t.startsWith("55")) t = t.slice(2);
+  if (t.length !== 10 && t.length !== 11) return null;
+  if (!DDDS_BR.has(Number(t.slice(0, 2)))) return null;
+  if (t.length === 11 && t[2] !== "9") return null;
+  return t;
+}
+const ERRO_TELEFONE = "Informe o WhatsApp com DDD. Exemplo: (69) 99999-9999.";
+
 function validarCPF(cpf) {
   cpf = cpf.replace(/\D/g, "");
 
@@ -774,7 +788,7 @@ app.post("/criar-pix", limitadorPix, async (req, res) => {
     const nome = sanitizarTexto(nomeBruto, 100);
     const sobrenome = sanitizarTexto(sobrenomeBruto, 100);
     const cpfLimpo = limparCPF(cpf);
-    const telefoneLimpo = limparTelefone(telefone);
+    const telefoneLimpo = telefoneComDDD(telefone);
 
     if (!nome) {
       return res.status(400).json({ sucesso: false, erro: "Informe o nome." });
@@ -782,6 +796,10 @@ app.post("/criar-pix", limitadorPix, async (req, res) => {
 
     if (!validarCPF(cpfLimpo)) {
       return res.status(400).json({ sucesso: false, erro: "CPF inválido." });
+    }
+
+    if (!telefoneLimpo) {
+      return res.status(400).json({ sucesso: false, erro: ERRO_TELEFONE });
     }
 
     /* Formato novo: itens = [{codigo, quantidade}, ...] (lista de compras).
@@ -2814,7 +2832,10 @@ app.post("/cartelas/pix-fisica", limitadorPix, async (req, res) => {
 
     const nome = sanitizarTexto(nomeBruto, 150);
     const cpfLimpo = limparCPF(cpf);
-    const telefoneLimpo = limparTelefone(telefone);
+    const telefoneLimpo = telefoneComDDD(telefone);
+    if (!telefoneLimpo) {
+      return res.status(400).json({ sucesso: false, erro: ERRO_TELEFONE });
+    }
 
     if (!numero_cartela) {
       return res.status(400).json({
@@ -2983,7 +3004,10 @@ app.post("/cartelas/pix-digital", limitadorPix, async (req, res) => {
     const rua = sanitizarTexto(ruaBruta, 150);
     const numero_endereco = sanitizarTexto(numeroEnderecoBruto, 20);
     const cpfLimpo = limparCPF(cpf);
-    const telefoneLimpo = limparTelefone(telefone);
+    const telefoneLimpo = telefoneComDDD(telefone);
+    if (!telefoneLimpo) {
+      return res.status(400).json({ sucesso: false, erro: ERRO_TELEFONE });
+    }
 
     if (!nome) {
       return res.status(400).json({
@@ -3460,10 +3484,10 @@ app.post("/cartelas/bonus/:codigo/resgatar", limitadorPix, async (req, res) => {
   const b = req.body || {};
   const nome = sanitizarTexto(b.nome, 150);
   const cpfLimpo = limparCPF(b.cpf);
-  const telefoneLimpo = limparTelefone(b.telefone);
+  const telefoneLimpo = telefoneComDDD(b.telefone);
   if (!nome) return res.status(400).json({ sucesso: false, erro: "Nome é obrigatório." });
   if (!validarCPF(cpfLimpo)) return res.status(400).json({ sucesso: false, erro: "CPF inválido." });
-  if (telefoneLimpo.length < 10) return res.status(400).json({ sucesso: false, erro: "Informe o WhatsApp com DDD." });
+  if (!telefoneLimpo) return res.status(400).json({ sucesso: false, erro: ERRO_TELEFONE });
   if (!["sim", "talvez", "nao"].includes(b.vai_na_festa)) return res.status(400).json({ sucesso: false, erro: "Informe se vai participar da festa." });
   const txt = v => String(sanitizarTexto(v, 120) || "").trim() || null;
   const endereco = { cep: String(b.cep || "").replace(/\D/g, "").slice(0, 8) || null, cidade: txt(b.cidade), bairro: txt(b.bairro), rua: txt(b.rua), numero_endereco: txt(b.numero_endereco) };

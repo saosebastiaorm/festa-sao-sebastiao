@@ -25,7 +25,8 @@ const sb = { from: tb => { const f = []; let op = 'select', obj; let single = fa
   rpc: async (n) => { const c = T.cartelas.find(x => x.status === 'disponivel'); if (!c) return { error: { message: 'NENHUMA_CARTELA_DIGITAL_DISPONIVEL' } }; c.status = 'pendente'; c.reservado_em = 'x'; return { data: { ...c } }; } };
 const rotas = {}; const app = { get: (p, l, h) => rotas['GET ' + p] = h, post: (p, l, h) => rotas['POST ' + p] = h };
 const geradas = [];
-const fn = new Function('app', 'supabase', 'limitadorPolling', 'limitadorPix', 'sanitizarTexto', 'limparCPF', 'limparTelefone', 'validarCPF', 'buscarLoteAtivo', 'cartelasDigitaisEmGeracao', 'gerarEGuardarCartelaDigital', 'console', bloco);
+const helpTel = src.slice(src.indexOf('const DDDS_BR'), src.indexOf('const ERRO_TELEFONE')) + src.slice(src.indexOf('const ERRO_TELEFONE'), src.indexOf('\n', src.indexOf('const ERRO_TELEFONE')) + 1);
+const fn = new Function('app', 'supabase', 'limitadorPolling', 'limitadorPix', 'sanitizarTexto', 'limparCPF', 'limparTelefone', 'validarCPF', 'buscarLoteAtivo', 'cartelasDigitaisEmGeracao', 'gerarEGuardarCartelaDigital', 'console', helpTel.replace('function telefoneComDDD', 'var limparTelefone = t => String(t || "").replace(/\\D/g, "");\nfunction telefoneComDDD') + bloco);
 fn(app, sb, null, null, (s, n) => String(s || '').trim().slice(0, n), c => String(c || '').replace(/\D/g, ''), c => String(c || '').replace(/\D/g, ''), c => c.length === 11 && c !== '00000000000',
   async () => ({ chave: 'oficial_2027' }), new Set(), async (c, tx) => { geradas.push(tx); }, { log() {}, error() {} });
 async function chama(r, params, body) { let st = 200, out; const res = { status(c) { st = c; return res; }, json(o) { out = o; return res; } }; await rotas[r]({ params, body }, res); return { st, ...out }; }
