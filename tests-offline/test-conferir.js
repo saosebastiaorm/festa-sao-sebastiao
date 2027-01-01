@@ -11,7 +11,7 @@ const T = { cartelas: [
   { id: 4, tipo: 'fisica', status: 'pago', numero_chance1: '24194-68', nome_comprador: 'Maria', cpf_comprador: '52998224725', whatsapp_comprador: '69999990000' },
   { id: 5, tipo: 'digital', status: 'pago', numero_chance1: '44006-33', numero_chance2: '49006-44', grade_chance1: G, grade_chance2: G, nome_comprador: 'João Souza', cpf_comprador: '11144477735', whatsapp_comprador: '69988887777' } ] };
 const sb = { from: tb => { const f = []; const q = { select() { return q; }, eq(k, v) { f.push(r => r[k] === v); return q; }, order() { return q; }, limit() { return q; },
-  or(s) { const vs = [...s.matchAll(/(\w+)\.eq\.([^,]+)/g)].map(m => [m[1], m[2]]); f.push(r => vs.some(([k, v]) => r[k] === v)); return q; },
+  or(s) { const vs = [...s.matchAll(/(\w+)\.(eq|like)\.([^,]+)/g)].map(m => [m[1], m[2], m[3]]); f.push(r => vs.some(([k, op, v]) => op === 'eq' ? r[k] === v : String(r[k] || '').startsWith(v.replace('%', '')))); return q; },
   then(res) { return res({ data: T[tb].filter(r => f.every(x => x(r))), error: null }); } }; return q; } };
 const rotas = {}; const app = { get: (p, l, h) => rotas['GET ' + p] = h, post: (p, l, h) => rotas['POST ' + p] = h };
 new Function('app', 'supabase', 'limitadorConferir', 'limparCPF', 'limparTelefone', 'validarCPF', 'console', bloco)(app, sb, null,
@@ -31,6 +31,10 @@ async function chama(body) { let st = 200, out; const res = { status(c) { st = c
   t('acrescentar por número + 4 do CPF', r.sucesso && r.cartelas[0].id === 5 && r.cartelas[0].dono === 'João');
   r = await chama({ numero: '4900644', cpf4: '7735' });
   t('aceita o número da 2ª chance e sem traço', r.sucesso && r.cartelas[0].id === 5);
+  r = await chama({ numero: '44006', cpf4: '7735' });
+  t('aceita só os 5 primeiros números', r.sucesso && r.cartelas[0].id === 5);
+  r = await chama({ numero: '689698', cpf4: '7735' });
+  t('6 números: pede o número certo com exemplo', r.st === 400 && /44003-50/.test(r.erro));
   r = await chama({ numero: '44006-33', cpf4: '0000' });
   t('4 do CPF errado: não acha', r.st === 404);
   r = await chama({ numero: '44005-11', cpf4: '4725' });

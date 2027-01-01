@@ -3400,14 +3400,17 @@ app.post("/cartelas/conferir", limitadorConferir, async (req, res) => {
     const colunas = "id,numero_chance1,numero_chance2,grade_chance1,grade_chance2,nome_comprador,cpf_comprador,whatsapp_comprador,tipo,status";
 
     if (b.numero) {
-      const numero = String(b.numero).trim();
+      /* aceita o número completo (44003-50) ou só os 5 primeiros (44003) */
+      const numero = String(b.numero).replace(/\D/g, "");
       const cpf4 = fimDigitos(b.cpf4, 4);
-      if (!/^\d{5}-?\d{2}$/.test(numero) || cpf4.length !== 4) {
-        return res.status(400).json({ sucesso: false, erro: "Informe o número da cartela e os 4 últimos números do CPF do dono." });
+      if ((numero.length !== 7 && numero.length !== 5) || cpf4.length !== 4) {
+        return res.status(400).json({ sucesso: false, erro: "Digite o número da cartela (ex.: 44003-50) e os 4 últimos números do CPF de quem comprou." });
       }
-      const num = numero.includes("-") ? numero : numero.slice(0, 5) + "-" + numero.slice(5);
-      const { data, error } = await supabase.from("cartelas").select(colunas)
-        .or(`numero_chance1.eq.${num},numero_chance2.eq.${num}`).limit(2);
+      const base = numero.slice(0, 5);
+      const filtro = numero.length === 7
+        ? `numero_chance1.eq.${base}-${numero.slice(5)},numero_chance2.eq.${base}-${numero.slice(5)}`
+        : `numero_chance1.like.${base}-%,numero_chance2.like.${base}-%`;
+      const { data, error } = await supabase.from("cartelas").select(colunas).or(filtro).limit(5);
       if (error) throw error;
       const c = (data || []).find(x => x.status === "pago" && fimDigitos(x.cpf_comprador, 4) === cpf4);
       if (!c) return res.status(404).json({ sucesso: false, erro: "Cartela não encontrada. Confira o número e os 4 últimos do CPF de quem comprou. A cartela precisa estar paga." });
