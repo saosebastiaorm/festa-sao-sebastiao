@@ -686,7 +686,8 @@ function registrarRotasVendas(app, deps) {
     verificarAcessoRetirada,
     limitadorOperador,
     sanitizarTexto,
-    codigoPedidoValido
+    codigoPedidoValido,
+    cartelas: cartelasDeps
   } = deps;
 
   /* Caixa: quem tem a tela "Caixa" liberada no perfil (cada um com o próprio login) */
@@ -1321,6 +1322,155 @@ function registrarRotasVendas(app, deps) {
       resumo_itens: p.resumo_itens
     };
   }
+
+  /* ===================================================================
+     CARTELA DIGITAL VENDIDA NO CAIXA (garçom / caixa), 01/2027
+     Dinheiro ou cartão (Pix de cartela é pelo site). O servidor separa as
+     cartelas digitais (mesma reserva do site), grava a venda no caixa
+     (item "CARTELA", sem produto e sem ficha) e já deixa as cartelas pagas,
+     no nome do comprador. Mesmo op_id = não vende duas vezes.
+     Cartelas da venda: pix_id "CX<id do pedido>-1", "-2"...
+  =================================================================== */
+  const CODIGO_CARTELA = "CARTELA";
+  const prefixoCartelaCaixa = pedidoId => `CX${Number(pedidoId)}-`;
+
+  async function cartelasDaVendaCaixa(pedidoId) {
+    const { data } = await supabase.from("cartelas")
+      .select("id,tipo,numero_chance1,numero_chance2,nome_comprador,whatsapp_comprador,pdf_url,pix_id,status")
+      .like("pix_id", prefixoCartelaCaixa(pedidoId) + "%").order("id", { ascending: true }).limit(50);
+    return data || [];
+  }
+  function cartelaCaixaPublica(c) {
+    return { id: c.id, numero_cartela: c.numero_chance1, numero_chance2: c.numero_chance2, nome: c.nome_comprador, whatsapp: c.whatsapp_comprador, pdf_url: c.pdf_url || null, tipo: c.tipo };
+  }
+  async function respostaVendaCartela(pedido, extra = {}) {
+    const lista = await cartelasDaVendaCaixa(pedido.id);
+    if (cartelasDeps && cartelasDeps.gerarImagem) lista.forEach(c => { if (!c.pdf_url && c.status === "pago") cartelasDeps.gerarImagem(c); });
+    await anexarItens(supabase, pedido, { comEntregas: true });
+    return { sucesso: true, pedido: limparPedidoCaixa(pedido), cartelas: lista.map(cartelaCaixaPublica), ...extra };
+  }
+
+  app.post("/caixa/cartela", ...acessoCaixa, async (req, res) => {
+    const reservadas = [];
+    const devolver = async () => {
+      if (!reservadas.length) return;
+      await supabase.from("cartelas").update({ status: "disponivel", reservado_em: null, pix_id: null })
+        .in("id", reservadas).eq("status", "pendente");
+    };
+    try {
+      if (!cartelasDeps) return res.status(503).json({ sucesso: false, erro: "Venda de cartela indisponível." });
+      const { buscarLoteAtivo, valorDaCompra, telefoneComDDD, limparCPF, validarCPF, ERRO_TELEFONE } = cartelasDeps;
+      const u = usuarioDaReq(req);
+      const sessao = await sessaoAberta(u.id);
+      if (!sessao) return res.status(400).json({ sucesso: false, erro: "Abra o caixa antes de vender." });
+
+      const b = req.body || {};
+      const opId = String(b.op_id || "");
+      if (!UUID_RE.test(opId)) return res.status(400).json({ sucesso: false, erro: "Código da venda inválido. Feche e abra a tela de novo." });
+
+      /* venda repetida (a resposta se perdeu): devolve a que já existe */
+      const { data: ja } = await supabase.from("pedidos").select("*").eq("sync_op_id", opId).maybeSingle();
+      if (ja) {
+        if (ja.vendedor_id !== u.id && req.papelUsuario !== "admin") return res.status(409).json({ sucesso: false, erro: "Venda já registrada por outro operador." });
+        return res.json(await respostaVendaCartela(ja, { repetida: true }));
+      }
+
+      const nome = sanitizarTexto(b.nome, 150);
+      const cpf = limparCPF(b.cpf);
+      const telefone = telefoneComDDD(b.telefone);
+      const quantidade = intPos(b.quantidade);
+      if (!nome || nome.length < 3) return res.status(400).json({ sucesso: false, erro: "Informe o nome do comprador." });
+      if (!validarCPF(cpf)) return res.status(400).json({ sucesso: false, erro: "CPF do comprador inválido." });
+      if (!telefone) return res.status(400).json({ sucesso: false, erro: ERRO_TELEFONE });
+      if (!["sim", "talvez", "nao"].includes(b.vai_na_festa)) return res.status(400).json({ sucesso: false, erro: "Informe se o comprador vai à festa." });
+      if (!quantidade || quantidade > 10) return res.status(400).json({ sucesso: false, erro: "Quantidade de cartelas: de 1 a 10." });
+
+      const lote = await buscarLoteAtivo(supabase, "digital");
+      if (!lote) return res.status(503).json({ sucesso: false, erro: "Cartelas digitais indisponíveis no momento." });
+      const preco = arred(await valorDaCompra(lote, cpf));
+      if (!(preco > 0)) return res.status(503).json({ sucesso: false, erro: "Preço da cartela não configurado." });
+      const total = arred(preco * quantidade);
+
+      const pg = montarPagamentosCaixa(b, total);
+      if (pg.erro) return res.status(400).json({ sucesso: false, erro: pg.erro });
+      if (pg.valorPix > 0) return res.status(400).json({ sucesso: false, erro: "Cartela no caixa: só dinheiro ou cartão. Para pagar com Pix, use o site." });
+
+      /* separa as cartelas (com trava no banco, igual ao site) */
+      for (let i = 0; i < quantidade; i++) {
+        const { data: r, error: e } = await supabase.rpc("reservar_cartela_digital", { p_lote: lote.chave });
+        if (e || !r) {
+          await devolver();
+          if (String(e && e.message || "").includes("NENHUMA_CARTELA_DIGITAL_DISPONIVEL")) {
+            return res.status(409).json({ sucesso: false, erro: i ? `Só há ${i} cartela(s) digital(is) disponível(is).` : "Não há cartelas digitais disponíveis." });
+          }
+          console.error("[CAIXA-CARTELA] reservar:", e);
+          return res.status(500).json({ sucesso: false, erro: "Erro ao separar a cartela. Tente de novo." });
+        }
+        reservadas.push(r.id);
+      }
+
+      const agora = new Date().toISOString();
+      const criado = await criarPedidoComItens(supabase, {
+        nome, sobrenome: "", cpf, telefone,
+        produto_tipo: CODIGO_CARTELA,
+        quantidade,
+        valor_total: total,
+        txid: null, pix_copia_cola: null,
+        status_pagamento: "pago", status_retirada: "pendente", status: "pago",
+        origem: "caixa",
+        forma_pagamento: pg.forma,
+        valor_recebido: pg.valorRecebido,
+        troco: pg.troco,
+        vendedor_id: u.id, vendedor_nome: u.nome,
+        caixa_sessao_id: sessao.id,
+        data_pagamento: agora
+      }, [{ produto_id: null, produto_codigo: CODIGO_CARTELA, produto_nome: "Cartela digital", preco_unitario: preco, quantidade, exige_horario: false, horario_retirada: null }],
+      "CX", pg.pagamentos, opId);
+
+      if (criado.erro) { await devolver(); return res.status(500).json({ sucesso: false, erro: criado.erro }); }
+      let { data: pedido } = await supabase.from("pedidos").select("*").eq("id", criado.id).single();
+      if (criado.ja_existia) { await devolver(); return res.json(await respostaVendaCartela(pedido, { repetida: true })); }
+
+      /* cartelas pagas, no nome do comprador */
+      const falhas = [];
+      for (let i = 0; i < reservadas.length; i++) {
+        const txid = prefixoCartelaCaixa(pedido.id) + (i + 1);
+        const { data: ok, error: eU } = await supabase.from("cartelas").update({
+          nome_comprador: nome, cpf_comprador: cpf, whatsapp_comprador: telefone, vai_na_festa: b.vai_na_festa,
+          valor_pago: preco, pix_id: txid, comprovante_id: txid, status: "pago", data_pagamento: agora
+        }).eq("id", reservadas[i]).eq("status", "pendente").select("id");
+        if (eU || !ok || !ok.length) { falhas.push(reservadas[i]); console.error("[CAIXA-CARTELA] gravar cartela", reservadas[i], eU); }
+      }
+      reservadas.length = 0;   /* daqui em diante não devolve: a venda existe */
+
+      pedido = await marcarPedidoComoPago(supabase, pedido);
+      /* cartela digital não tem retirada: já sai entregue */
+      const { data: itensPedido } = await supabase.from("pedido_itens").select("id,quantidade,quantidade_entregue").eq("pedido_id", pedido.id);
+      const lista = (itensPedido || []).map(i => ({ item_id: i.id, quantidade: i.quantidade - i.quantidade_entregue })).filter(i => i.quantidade > 0);
+      if (lista.length) {
+        const r = await registrarEntrega(supabase, pedido, lista, u, "caixa");
+        if (r.erro) console.error("[CAIXA-CARTELA] entrega:", r.erro);
+      }
+      const { data: recarregado } = await supabase.from("pedidos").select("*").eq("id", pedido.id).single();
+      if (recarregado) pedido = recarregado;
+      console.log(`[CAIXA-CARTELA] pedido=${pedido.codigo_pedido} qtd=${quantidade} total=${total} operador=${u.nome}`);
+      return res.json(await respostaVendaCartela(pedido, {
+        total, troco: pg.troco, preco,
+        aviso: falhas.length ? "Venda registrada, mas " + falhas.length + " cartela(s) não foram gravadas. Chame o administrador." : null
+      }));
+    } catch (erro) {
+      console.error("[CAIXA-CARTELA] ERRO:", erro);
+      await devolver().catch(() => {});
+      return res.status(500).json({ sucesso: false, erro: "Erro interno ao vender a cartela." });
+    }
+  });
+
+  /* cartelas de uma venda do caixa (para ver a imagem e mandar no WhatsApp) */
+  app.get("/caixa/cartela/:id", ...acessoCaixa, async (req, res) => {
+    const pedido = await buscarVendaDoCaixa(req, req.params.id);
+    if (!pedido) return res.status(404).json({ sucesso: false, erro: "Venda não encontrada." });
+    return res.json(await respostaVendaCartela(pedido));
+  });
 
   /* Status de uma venda Pix do caixa (consulta o Sicredi) */
   app.get("/caixa/venda/:id/status", ...acessoCaixa, async (req, res) => {

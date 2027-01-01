@@ -43,3 +43,10 @@ contexto completo do projeto (festa 24/01/2027, Rolim de Moura/RO), cartelas, Pi
 
 ## Telefone com DDD (01/2027)
 - `telefoneComDDD()` em `server.js`: aceita 10 ou 11 números com DDD válido do Brasil (com 11, o 3º é 9; tira "+55"). `/cartelas/pix-fisica`, `/cartelas/pix-digital`, `/criar-pix` (produtos) e o resgate do bônus recusam telefone sem DDD ("Informe o WhatsApp com DDD..."). Cartelas antigas gravadas sem DDD continuam funcionando: o login do cliente acha cartela pelo CPF e o `/cartelas/conferir` compara os 8 últimos dígitos. Teste: `node tests-offline/test-telefone.js`.
+
+## Cartela digital vendida no caixa (garçom) — 01/2027
+- `POST /caixa/cartela` (em `src/vendas/vendas.js`, tela Caixa, caixa aberto): `{op_id, nome, cpf, telefone (com DDD), vai_na_festa, quantidade 1–10, forma_pagamento dinheiro|cartao|misto (+valor_recebido/cartao_tipo/pagamentos)}`. Pix recusado (cartela com Pix é no site). Sem SQL novo.
+- Separa as digitais com `reservar_cartela_digital` (mesmo lote/preço do site, `valorDaCompra`), cria a venda no caixa com `fpss_criar_pedido_sync` (op_id = não vende 2x; item `CARTELA` sem produto e sem ficha, já entregue) e deixa as cartelas pagas no nome do comprador com `pix_id = CX<id do pedido>-1, -2…`. Erro antes de gravar a venda devolve as cartelas. Imagem pelo mesmo `gerarEGuardarCartelaDigital` (via `gerarImagemBonusSeFalta`).
+- `GET /caixa/cartela/:id` devolve as cartelas da venda (número, pdf_url) para mandar no WhatsApp.
+- Dashboard geral: `cartelas.caixa_valor` (cartelas `CX%-%`) — a tela desconta do "Total geral" porque o valor já está no caixa.
+- Reembolso da venda NÃO libera as cartelas (fazer na mão, se precisar). Teste: `node tests-offline/test-caixa-cartela.js`.

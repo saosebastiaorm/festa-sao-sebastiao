@@ -1323,6 +1323,13 @@ app.get("/admin/dashboard/geral", exigirPagina("dashboard"), async (req, res) =>
       console.error("[DASHBOARD] geral:", error?.message);
       return res.status(500).json({ sucesso: false, erro: "Erro ao carregar o painel geral (rode o SQL 2026-10-11d)." });
     }
+    /* cartelas digitais vendidas no CAIXA (pix_id "CX<pedido>-n"): o valor já está no total do caixa;
+       a tela desconta para não somar duas vezes no "Total geral" */
+    if (data.cartelas) {
+      const { data: cx } = await supabase.from("cartelas").select("valor_pago").eq("status", "pago").like("pix_id", "CX%-%").limit(20000);
+      data.cartelas.caixa_qtd = (cx || []).length;
+      data.cartelas.caixa_valor = Math.round((cx || []).reduce((t, c) => t + Number(c.valor_pago || 0), 0) * 100) / 100;
+    }
     return res.json({ sucesso: true, ...data });
   } catch (erro) {
     return res.status(500).json({ sucesso: false, erro: "Erro interno dashboard." });
@@ -4709,7 +4716,9 @@ vendas.registrarRotasVendas(app, {
   limitadorOperador,
   criarLimitador,
   sanitizarTexto,
-  codigoPedidoValido
+  codigoPedidoValido,
+  /* cartela digital vendida no caixa (dinheiro/cartão) */
+  cartelas: { buscarLoteAtivo, valorDaCompra, telefoneComDDD, limparCPF, validarCPF, ERRO_TELEFONE, gerarImagem: gerarImagemBonusSeFalta }
 });
 
 /* =====================================================
