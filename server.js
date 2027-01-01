@@ -1623,6 +1623,26 @@ app.get("/admin/produtos", exigirPagina("produtos"), async (req, res) => {
 /* =====================================================
    ADMIN PRODUTOS - CRIAR / ATUALIZAR
 ===================================================== */
+/* Reordenar produtos (arrastar na tela Produtos): recebe a lista de ids na
+   ordem nova e grava ordem = 10, 20, 30... */
+app.put("/admin/produtos/ordem", exigirPagina("produtos_cadastro"), async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
+    if (!ids.length || new Set(ids).size !== ids.length || ids.length > 500) {
+      return res.status(400).json({ sucesso: false, erro: "Lista de produtos inválida." });
+    }
+    const agora = new Date().toISOString();
+    for (let i = 0; i < ids.length; i++) {
+      const { error } = await supabase.from("produtos").update({ ordem: (i + 1) * 10, updated_at: agora }).eq("id", ids[i]);
+      if (error) throw error;
+    }
+    return res.json({ sucesso: true, total: ids.length });
+  } catch (e) {
+    console.error("[PRODUTOS] ERRO AO REORDENAR:", e);
+    return res.status(500).json({ sucesso: false, erro: "Não foi possível salvar a nova ordem." });
+  }
+});
+
 app.post("/admin/produtos", exigirPagina("produtos_cadastro"), async (req, res) => {
   
   try {
